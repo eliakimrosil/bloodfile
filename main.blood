@@ -21,12 +21,20 @@ priv enum ContextTarget {
 }
 
 @derive(Eq)
+priv struct DeleteTarget {
+    path: str,
+    name: str,
+    is_dir: bool,
+}
+
+@derive(Eq)
 priv enum DialogKind {
     None,
     NewFolder { name: str },
     NewFile { name: str },
     Rename { target_path: str, old_name: str, name: str },
-    ConfirmDelete { target_path: str, name: str, is_dir: bool },
+    ConfirmDelete { targets: Vec<DeleteTarget> },
+    ConfirmEmptyTrash,
     Properties { item: FileItem },
     About,
 }
@@ -35,25 +43,49 @@ priv enum DialogKind {
 priv enum HostAction {
     Reload,
     ReloadTheme,
+    CheckWatch,
     OpenExternal { path: str },
     RunCustomAction { cmd: str, target: str },
     CreateFolder { name: str },
     CreateFile { name: str },
     RenameItem { old_path: str, new_name: str },
-    DeleteItem { path: str, is_dir: bool },
-    Paste { clip: ClipboardItem },
+    TrashItems { targets: Vec<DeleteTarget> },
+    RestoreTrashItems { names: Vec<str> },
+    EmptyTrash,
+    DeleteItems { targets: Vec<DeleteTarget> },
+    PasteBatch { clips: Vec<ClipboardItem> },
     SaveBookmark { label: str, path: str },
+}
+
+pub struct TabSnapshot {
+    pub id: u64,
+    pub cwd: str,
+    pub history_back: Vec<str>,
+    pub history_fwd: Vec<str>,
+    pub filter_query: str,
 }
 
 @derive(Eq)
 pub enum Msg {
+    WindowChanged(ui.WindowInfo),
+    PollWatch,
     Navigate(str),
     GoBack,
     GoForward,
     GoUp,
     GoHome,
+    GoTrash,
     Refresh,
-    Select(u64),
+    NewTab(str),
+    NewTabHere,
+    CloseTab(u64),
+    CloseActiveTab,
+    SelectTab(u64),
+    NextTab,
+    PrevTab,
+    OpenSelectedInNewTab,
+    ClickItem { idx: u64, ctrl: bool, shift: bool },
+    SelectAll,
     ClearSelection,
     Activate(u64),
     ActivateSelected,
@@ -84,6 +116,9 @@ pub enum Msg {
     OpenNewFolderDialog,
     OpenNewFileDialog,
     OpenRenameDialog,
+    TrashSelected,
+    RestoreSelectedFromTrash,
+    OpenEmptyTrashDialog,
     OpenDeleteDialog,
     OpenPropertiesDialog,
     OpenAboutDialog,
@@ -93,7 +128,8 @@ pub enum Msg {
     RunCustomAction(u64),
     OpenTerminalHere,
     AddCurrentBookmark,
-    MoveSelection(i64),
+    MoveSelectionHoriz(i64),
+    MoveSelectionVert(i64),
     Quit,
 }
 
@@ -102,10 +138,18 @@ pub struct AppState {
     pub cwd: str,
     pub cfg: ThunarConfig,
     pub theme_meta: ThemeMeta,
+    pub theme_stamp: (i64, i64),
+    pub dir_mtime: i64 = 0,
+    pub win_w: f32 = 760.0,
     pub use_light_override: bool = false,
     pub icons: IconAtlas = IconAtlas.empty(),
     pub items: Vec<FileItem> = [],
-    pub selected: Option<u64> = .None,
+    pub selected: Vec<u64> = [],
+    pub anchor: Option<u64> = .None,
+    pub cursor: Option<u64> = .None,
+    pub tabs: Vec<TabSnapshot> = [],
+    pub active_tab: u64 = 0u64,
+    pub next_tab_id: u64 = 2u64,
     pub open_menu: OpenMenu = .None,
     pub ctx_target: ContextTarget = .None,
     pub ctx_x: f32 = 120.0,
@@ -117,7 +161,7 @@ pub struct AppState {
     pub filter_query: str = "",
     pub sort_by: SortBy = .Name,
     pub sort_asc: bool = true,
-    pub clipboard: Option<ClipboardItem> = .None,
+    pub clipboard: Vec<ClipboardItem> = [],
     pub dialog: DialogKind = .None,
     pub status: str = "",
     pub pending: Vec<HostAction> = [],
@@ -135,9 +179,138 @@ priv fn ui_theme_mode(pal: DesktopPalette) -> ui.tokens.Theme {
     if pal.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 }
 
+priv fn is_in_trash(s: AppState) -> bool {
+    s.cwd == trash_files_dir(s.home)
+}
+
+priv fn is_idx_selected(sel: Vec<u64>, ix: u64) -> bool {
+    for i in 0..sel.len() {
+        if sel.get_cloned(i) == .Some(ix) { return true }
+    }
+    false
+}
+
+priv fn primary_selected_idx(s: AppState) -> Option<u64> {
+    if s.cursor is .Some(c) {
+        if c < s.items.len() && is_idx_selected(s.selected, c) {
+            return .Some(c)
+        }
+    }
+    if !s.selected.is_empty() {
+        if s.selected.get_cloned(0) is .Some(ix) {
+            if ix < s.items.len() { return .Some(ix) }
+        }
+    }
+    .None
+}
+
 priv fn selected_item(s: AppState) -> Option<FileItem> {
-    let .Some(ix) = s.selected else { return .None }
+    let .Some(ix) = primary_selected_idx(s) else { return .None }
     s.items.get_cloned(ix)
+}
+
+priv fn selected_items_list(s: AppState) -> Vec<FileItem> {
+    let out: Vec<FileItem> = []
+    for i in 0..s.items.len() {
+        if is_idx_selected(s.selected, i) {
+            if s.items.get_cloned(i) is .Some(it) {
+                out.push(move it)
+            }
+        }
+    }
+    out
+}
+
+priv fn selected_total_bytes(s: AppState) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..s.items.len() {
+        if is_idx_selected(s.selected, i) {
+            if s.items.get_view(i) is .Some(it) {
+                if !it.is_dir {
+                    total += it.size
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn set_single_selection(mut s: AppState, ix: u64) {
+    s.selected = [ix]
+    s.anchor = .Some(ix)
+    s.cursor = .Some(ix)
+}
+
+priv fn clear_selection(mut s: AppState) {
+    s.selected = []
+    s.anchor = .None
+    s.cursor = .None
+}
+
+priv fn icon_grid_cols(win_w: f32, sidebar_w: f32, zoom_pct: u64) -> u64 {
+    let usable_w = win_w - sidebar_w - 28.0
+    let tile_w: f32 = if zoom_pct >= 150 {
+        138.0
+    } else if zoom_pct <= 75 {
+        98.0
+    } else {
+        118.0
+    }
+    let raw_cols = if usable_w > 0.0 { (usable_w / tile_w).to_u64() } else { 3u64 }
+    if raw_cols < 3u64 { 3u64 } else if raw_cols > 7u64 { 7u64 } else { raw_cols }
+}
+
+priv fn folder_label_for(cwd: str, home: str) -> str {
+    if cwd == home { return "Home" }
+    if cwd == trash_files_dir(home) { return "Trash" }
+    if cwd == "/" { return "/" }
+    let parts = cwd.split("/")
+    if !parts.is_empty() {
+        let tail = parts.get_cloned(parts.len() - 1) ?? cwd.clone()
+        if !tail.is_empty() { return tail }
+    }
+    cwd.clone()
+}
+
+priv fn ensure_tabs_initialized(mut s: AppState) {
+    if s.tabs.is_empty() {
+        s.tabs.push(TabSnapshot {
+            id: 1u64,
+            cwd: s.cwd.clone(),
+            history_back: s.history_back.clone(),
+            history_fwd: s.history_fwd.clone(),
+            filter_query: s.filter_query.clone(),
+        })
+        s.active_tab = 0u64
+    }
+}
+
+priv fn save_active_tab(mut s: AppState) {
+    ensure_tabs_initialized(mut s)
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].cwd = s.cwd.clone()
+        s.tabs[s.active_tab].history_back = s.history_back.clone()
+        s.tabs[s.active_tab].history_fwd = s.history_fwd.clone()
+        s.tabs[s.active_tab].filter_query = s.filter_query.clone()
+    }
+}
+
+priv fn load_active_tab(mut s: AppState) {
+    ensure_tabs_initialized(mut s)
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1u64
+    }
+    let ix = s.active_tab
+    s.cwd = s.tabs[ix].cwd.clone()
+    s.location_draft = s.cwd.clone()
+    s.history_back = s.tabs[ix].history_back.clone()
+    s.history_fwd = s.tabs[ix].history_fwd.clone()
+    s.filter_query = s.tabs[ix].filter_query.clone()
+    s.search_open = !s.filter_query.is_empty()
+    clear_selection(mut s)
+    s.ctx_target = .None
+    s.open_menu = .None
+    s.pending.push(.Reload)
 }
 
 priv fn trim_label(s: str, max_chars: u64) -> str {
@@ -164,19 +337,7 @@ priv fn clamp_pos(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
-    let parts = s.cwd.split("/")
-    let tail = if !parts.is_empty() {
-        parts.get_cloned(parts.len() - 1) ?? s.cwd.clone()
-    } else {
-        s.cwd.clone()
-    }
-    let folder_name = if s.cwd == s.home {
-        "Home"
-    } else if tail.is_empty() {
-        "/"
-    } else {
-        tail
-    }
+    let folder_name = folder_label_for(s.cwd, s.home)
     let title = "$folder_name — BloodFile"
     let pal = active_pal(s)
     sh.window_with(
@@ -190,8 +351,10 @@ priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
             theme: ui_theme_mode(pal)
         },
     )
+    sh.on_change { info => Msg.WindowChanged(info) }
     sh.on_close(.Quit)
     sh.on_quit(.Quit)
+    sh.every("fs_watch", std.time.seconds(1), .PollWatch)
 }
 
 pub fn draw(_win: Win, s: AppState, mut v: ui.View<Msg>) {
@@ -199,7 +362,7 @@ pub fn draw(_win: Win, s: AppState, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Reusable flat desktop widgets (zero card-soup, hairline desktop aesthetic)
+// Reusable flat desktop widgets
 // ---------------------------------------------------------------------------
 
 priv struct IconBtnSpec {
@@ -320,7 +483,7 @@ priv fn draw_dlg_btn(mut v: ui.View<Msg>, spec: DlgBtnSpec, pal: DesktopPalette,
 }
 
 // ---------------------------------------------------------------------------
-// Menubar (native desktop chrome, flush edge-to-edge)
+// Menubar
 // ---------------------------------------------------------------------------
 
 priv fn draw_menubar_item(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: DesktopPalette, menu: OpenMenu) {
@@ -359,7 +522,7 @@ priv fn draw_menubar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Single-row Navigation & Location Toolbar (ThunarLocationButtons default)
+// Single-row Navigation & Location Toolbar + Optional Tab Bar
 // ---------------------------------------------------------------------------
 
 priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
@@ -372,7 +535,6 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
 
     v.col("toolbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
         v.row("toolbar", ui.Box { style: tb_st, h: .Fixed { pt: 38.0 }, align: .Center, gap: 6.0 }) { mut v =>
-            // History & hierarchy nav
             v.row("nav_grp", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                 draw_icon_btn(mut v, IconBtnSpec { key: "nav_b", img: s.icons.nav_back, fallback: "←", active: false, disabled: s.history_back.is_empty() }, pal, .GoBack)
                 draw_icon_btn(mut v, IconBtnSpec { key: "nav_f", img: s.icons.nav_fwd, fallback: "→", active: false, disabled: s.history_fwd.is_empty() }, pal, .GoForward)
@@ -380,7 +542,6 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 draw_icon_btn(mut v, IconBtnSpec { key: "nav_h", img: s.icons.nav_home, fallback: "~", active: false, disabled: false }, pal, .GoHome)
             }
 
-            // Location bar (ThunarLocationButtons or editable Entry)
             let loc_box_st = v.style(ui.Style {
                 bg: .Some(pal.view_bg)
                 border: .Some(pal.border)
@@ -452,7 +613,6 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 )
             }
 
-            // Right utility icons (Search, View switcher, New Folder, Kitty Terminal)
             v.row("right_grp", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
                 draw_icon_btn(mut v, IconBtnSpec { key: "tb_search", img: s.icons.act_search, fallback: "?", active: s.search_open || !s.filter_query.is_empty(), disabled: false }, pal, .ToggleSearch)
                 v.rect("vs1", ui.Box { style: vsep_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } })
@@ -464,7 +624,6 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
             }
         }
 
-        // Collapsible filter bar (only shown when user invokes Ctrl+F or Search icon)
         if s.search_open || !s.filter_query.is_empty() {
             let fbar_st = v.style(ui.Style {
                 bg: .Some(pal.header_bg)
@@ -511,8 +670,126 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_tab_bar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    if s.tabs.len() <= 1u64 { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.header_bg)
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+
+    v.col("tabbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
+        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            for i in 0..s.tabs.len() {
+                let .Some(t) = s.tabs.get_view(i) else { continue }
+                let is_active = i == s.active_tab
+                let tid = t.id
+                let tab_cwd = if is_active { s.cwd.clone() } else { t.cwd.clone() }
+                let lbl = trim_label(folder_label_for(tab_cwd, s.home), 18)
+                let tab_st = v.style(ui.Style {
+                    bg: if is_active { .Some(pal.view_bg) } else { .Some(pal.surface_bg.with_alpha(0.45)) }
+                    hover_bg: if is_active { .Some(pal.view_bg) } else { .Some(pal.surface_hover.with_alpha(0.65)) }
+                    border: if is_active { .Some(pal.border) } else { .None }
+                    border_w: if is_active { 1.0 } else { 0.0 }
+                    radius: 4.0
+                    pad: ui.Insets.xy(10.0, 3.0)
+                })
+                let txt_st = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                    color: .Some(if is_active { pal.fg } else { pal.muted_fg })
+                })
+                v.row("ftab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(Msg.SelectTab(i))
+                    v.text("lbl", lbl, txt_st)
+                    let x_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                        color: .Some(pal.muted_fg)
+                    })
+                    v.row("fx_$tid", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.CloseTab(tid))
+                        v.text("xt", "×", x_st)
+                    }
+                }
+            }
+            let plus_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(pal.surface_hover.with_alpha(0.5))
+                radius: 4.0
+                pad: ui.Insets.xy(7.0, 2.0)
+            })
+            let plus_txt = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                color: .Some(pal.muted_fg)
+            })
+            v.row("ftab_add", ui.Box { w: .Hug, h: .Fill, style: plus_st, align: .Center }) { mut v =>
+                v.on_click(.NewTabHere)
+                v.text("pt", "+", plus_txt)
+            }
+        }
+        v.rect("ftab_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+priv fn draw_trash_banner(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    if !is_in_trash(s) { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.surface_bg.with_alpha(0.65))
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(pal.fg)
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.window_bg)
+        hover_bg: .Some(pal.surface_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(pal.danger.with_alpha(0.18))
+        hover_bg: .Some(pal.danger.with_alpha(0.32))
+        border: .Some(pal.danger.with_alpha(0.55))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let btn_txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(pal.fg)
+    })
+    let danger_txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(pal.danger)
+    })
+
+    v.col("trash_banner_wrap", ui.Box { gap: 0.0 }) { mut v =>
+        v.row("trash_banner", ui.Box { style: bar_st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.text("tl", "Trash — items here can be restored or permanently emptied.", lbl_st)
+            v.row("tbtns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if !s.selected.is_empty() {
+                    v.row("tr_rest", ui.Box { w: .Hug, style: btn_st, align: .Center }) { mut v =>
+                        v.on_click(.RestoreSelectedFromTrash)
+                        v.text("l", "Restore Selected", btn_txt)
+                    }
+                }
+                if !s.items.is_empty() {
+                    v.row("tr_empty", ui.Box { w: .Hug, style: danger_btn_st, align: .Center }) { mut v =>
+                        v.on_click(.OpenEmptyTrashDialog)
+                        v.text("l", "Empty Trash", danger_txt)
+                    }
+                }
+            }
+        }
+        v.rect("tr_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Flush Left Places Sidebar (Thunar Places Pane)
+// Flush Left Places Sidebar
 // ---------------------------------------------------------------------------
 
 priv struct PlaceRow {
@@ -537,13 +814,23 @@ priv fn draw_place_row(mut v: ui.View<Msg>, row: PlaceRow, cwd: str, pal: Deskto
         font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
         color: .Some(if active { pal.fg } else { pal.fg.with_alpha(0.82) })
     })
+    let target = row.target.clone()
     v.row(row.key, ui.Box { style: row_st, h: .Fixed { pt: 29.0 }, align: .Center, gap: 9.0 }) { mut v =>
-        v.on_click(Msg.Navigate(row.target.clone()))
         v.rect("ind", ui.Box { style: bar_st, w: .Fixed { pt: 3.0 }, h: .Fill })
         if !row.img.is_none() {
             v.image("ic", ui.Size.new(15.0, 15.0), row.img)
         }
         v.text("lbl", row.label, lbl_st)
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        match ev.kind {
+            .Down { button, .. } => match button {
+                .Left => ui.Reply.Send(Msg.Navigate(target.clone()))
+                .Middle => ui.Reply.Send(Msg.NewTab(target.clone()))
+                _ => ui.Reply.Pass
+            }
+            _ => ui.Reply.Pass
+        }
     }
 }
 
@@ -573,11 +860,10 @@ priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
             v.text("hdr_pl", "PLACES", hdr_st)
             draw_place_row(mut v, PlaceRow { key: "pl_home", img: s.icons.place_home, label: "Home", target: s.home.clone() }, s.cwd, pal)
             draw_place_row(mut v, PlaceRow { key: "pl_proj", img: s.icons.place_folder, label: "Projects", target: "${s.home}/Projects/linux" }, s.cwd, pal)
-            draw_place_row(mut v, PlaceRow { key: "pl_auto", img: s.icons.place_folder, label: "Automation", target: "${s.home}/Automation" }, s.cwd, pal)
+            draw_place_row(mut v, PlaceRow { key: "pl_trash", img: s.icons.place_trash, label: "Trash", target: trash_files_dir(s.home) }, s.cwd, pal)
 
             v.text("hdr_dev", "DEVICES", hdr_st)
             draw_place_row(mut v, PlaceRow { key: "dev_root", img: s.icons.place_drive, label: "File System", target: "/" }, s.cwd, pal)
-            draw_place_row(mut v, PlaceRow { key: "dev_sd", img: s.icons.place_sd, label: "SD Card", target: "/sdcard" }, s.cwd, pal)
             draw_place_row(mut v, PlaceRow { key: "dev_tmp", img: s.icons.place_folder, label: "Temp", target: "/tmp" }, s.cwd, pal)
 
             if !s.cfg.bookmarks.is_empty() {
@@ -603,21 +889,12 @@ priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Main File Area: Borderless Icon Grid (ThunarIconView) & Flush Details View
+// Main File Area: Borderless Icon Grid & Flush Details View
 // ---------------------------------------------------------------------------
 
 priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     let vp_w = v.vp().w
-    let usable_w = vp_w - s.cfg.sidebar_w - 28.0
-    let tile_w: f32 = if s.cfg.icon_zoom_pct >= 150 {
-        138.0
-    } else if s.cfg.icon_zoom_pct <= 75 {
-        98.0
-    } else {
-        118.0
-    }
-    let raw_cols = (usable_w / tile_w).to_u64()
-    let cols_count: u64 = if raw_cols < 3u64 { 3u64 } else if raw_cols > 7u64 { 7u64 } else { raw_cols }
+    let cols_count = icon_grid_cols(vp_w, s.cfg.sidebar_w, s.cfg.icon_zoom_pct)
     let icon_pt: f32 = if s.cfg.icon_zoom_pct >= 150 {
         60.0
     } else if s.cfg.icon_zoom_pct <= 75 {
@@ -649,7 +926,9 @@ priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                         }
                         let .Some(it_v) = s.items.get_view(ix) else { continue }
                         let it = it_v.clone()
-                        let is_sel = s.selected == .Some(ix)
+                        let is_sel = is_idx_selected(s.selected, ix)
+                        let is_dir = it.is_dir
+                        let item_path = it.path.clone()
                         let img = pick_item_icon(s.icons, it)
 
                         let tile_st = v.style(ui.Style {
@@ -689,14 +968,22 @@ priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                             match ev.kind {
                                 .Down { button, clicks } => match button {
                                     .Left => {
-                                        if single_click || clicks >= 2u32 {
+                                        if ev.mods.cmd || ev.mods.shift {
+                                            ui.Reply.Send(Msg.ClickItem { idx: ix, ctrl: ev.mods.cmd, shift: ev.mods.shift })
+                                        } else if single_click || clicks >= 2u32 {
                                             ui.Reply.Send(Msg.Activate(ix))
                                         } else {
-                                            ui.Reply.Send(Msg.Select(ix))
+                                            ui.Reply.Send(Msg.ClickItem { idx: ix, ctrl: false, shift: false })
+                                        }
+                                    }
+                                    .Middle => {
+                                        if is_dir {
+                                            ui.Reply.Send(Msg.NewTab(item_path.clone()))
+                                        } else {
+                                            ui.Reply.Pass
                                         }
                                     }
                                     .Right => ui.Reply.Send(Msg.OpenItemContext { idx: ix, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
-                                    _ => ui.Reply.Pass
                                 }
                                 _ => ui.Reply.Pass
                             }
@@ -758,7 +1045,9 @@ priv fn draw_details_list(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
                 for ix in 0..s.items.len() {
                     let .Some(it_v) = s.items.get_view(ix) else { continue }
                     let it = it_v.clone()
-                    let is_sel = s.selected == .Some(ix)
+                    let is_sel = is_idx_selected(s.selected, ix)
+                    let is_dir = it.is_dir
+                    let item_path = it.path.clone()
                     let img = pick_item_icon(s.icons, it)
                     let zebra = (ix % 2u64) == 1u64
                     let row_st = v.style(ui.Style {
@@ -810,14 +1099,22 @@ priv fn draw_details_list(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
                         match ev.kind {
                             .Down { button, clicks } => match button {
                                 .Left => {
-                                    if single_click || clicks >= 2u32 {
+                                    if ev.mods.cmd || ev.mods.shift {
+                                        ui.Reply.Send(Msg.ClickItem { idx: ix, ctrl: ev.mods.cmd, shift: ev.mods.shift })
+                                    } else if single_click || clicks >= 2u32 {
                                         ui.Reply.Send(Msg.Activate(ix))
                                     } else {
-                                        ui.Reply.Send(Msg.Select(ix))
+                                        ui.Reply.Send(Msg.ClickItem { idx: ix, ctrl: false, shift: false })
+                                    }
+                                }
+                                .Middle => {
+                                    if is_dir {
+                                        ui.Reply.Send(Msg.NewTab(item_path.clone()))
+                                    } else {
+                                        ui.Reply.Pass
                                     }
                                 }
                                 .Right => ui.Reply.Send(Msg.OpenItemContext { idx: ix, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
-                                _ => ui.Reply.Pass
                             }
                             _ => ui.Reply.Pass
                         }
@@ -853,7 +1150,7 @@ priv fn draw_floating_menu_shell(
 ) {
     let vp = v.vp()
     let left = clamp_pos(x, 4.0, vp.w - width - 8.0)
-    let top = clamp_pos(y, 4.0, vp.h - 240.0)
+    let top = clamp_pos(y, 4.0, vp.h - 280.0)
 
     let scrim_st = v.style(ui.Style {
         overlay: true
@@ -888,8 +1185,10 @@ priv fn draw_floating_menu_shell(
 
 priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     if s.open_menu == .None { return }
-    let has_sel = s.selected is .Some(_)
-    let has_clip = s.clipboard is .Some(_)
+    let has_sel = !s.selected.is_empty()
+    let single_sel = s.selected.len() == 1u64
+    let has_clip = !s.clipboard.is_empty()
+    let in_trash = is_in_trash(s)
     let x: f32 = match s.open_menu {
         .File => 6.0
         .Edit => 46.0
@@ -900,14 +1199,17 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
     }
     let y: f32 = 28.0
 
-    draw_floating_menu_shell(mut v, "mb_dropdown", x, y, 224.0, pal) { mut v =>
+    draw_floating_menu_shell(mut v, "mb_dropdown", x, y, 232.0, pal) { mut v =>
         match s.open_menu {
             .File => {
+                draw_menu_row(mut v, MenuItemSpec { key: "m_ntab", label: "New Tab", shortcut: "Ctrl+T", disabled: false, destructive: false }, pal, .NewTabHere)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_ctab", label: "Close Tab", shortcut: "Ctrl+W", disabled: false, destructive: false }, pal, .CloseActiveTab)
+                draw_menu_sep(mut v, "s0", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "m_mkdir", label: "Create Folder…", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false }, pal, .OpenNewFolderDialog)
                 draw_menu_row(mut v, MenuItemSpec { key: "m_mkfile", label: "Create Document…", shortcut: "", disabled: false, destructive: false }, pal, .OpenNewFileDialog)
                 draw_menu_sep(mut v, "s1", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "m_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
-                draw_menu_row(mut v, MenuItemSpec { key: "m_props", label: "Properties", shortcut: "Alt+Enter", disabled: !has_sel, destructive: false }, pal, .OpenPropertiesDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_props", label: "Properties", shortcut: "Alt+Enter", disabled: !single_sel, destructive: false }, pal, .OpenPropertiesDialog)
                 draw_menu_sep(mut v, "s2", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "m_quit", label: "Close Window", shortcut: "Ctrl+Q", disabled: false, destructive: false }, pal, .Quit)
             }
@@ -915,9 +1217,16 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
                 draw_menu_row(mut v, MenuItemSpec { key: "e_cut", label: "Cut", shortcut: "Ctrl+X", disabled: !has_sel, destructive: false }, pal, .CutSelected)
                 draw_menu_row(mut v, MenuItemSpec { key: "e_copy", label: "Copy", shortcut: "Ctrl+C", disabled: !has_sel, destructive: false }, pal, .CopySelected)
                 draw_menu_row(mut v, MenuItemSpec { key: "e_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
+                draw_menu_sep(mut v, "s0", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_all", label: "Select All", shortcut: "Ctrl+A", disabled: s.items.is_empty(), destructive: false }, pal, .SelectAll)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_ren", label: "Rename…", shortcut: "F2", disabled: !single_sel, destructive: false }, pal, .OpenRenameDialog)
                 draw_menu_sep(mut v, "s1", pal)
-                draw_menu_row(mut v, MenuItemSpec { key: "e_ren", label: "Rename…", shortcut: "F2", disabled: !has_sel, destructive: false }, pal, .OpenRenameDialog)
-                draw_menu_row(mut v, MenuItemSpec { key: "e_del", label: "Delete", shortcut: "Del", disabled: !has_sel, destructive: true }, pal, .OpenDeleteDialog)
+                if in_trash {
+                    draw_menu_row(mut v, MenuItemSpec { key: "e_rest", label: "Restore from Trash", shortcut: "", disabled: !has_sel, destructive: false }, pal, .RestoreSelectedFromTrash)
+                } else {
+                    draw_menu_row(mut v, MenuItemSpec { key: "e_trash", label: "Move to Trash", shortcut: "Del", disabled: !has_sel, destructive: false }, pal, .TrashSelected)
+                }
+                draw_menu_row(mut v, MenuItemSpec { key: "e_del", label: "Delete Permanently…", shortcut: "Shift+Del", disabled: !has_sel, destructive: true }, pal, .OpenDeleteDialog)
             }
             .View => {
                 draw_menu_row(mut v, MenuItemSpec { key: "v_rel", label: "Reload", shortcut: "F5", disabled: false, destructive: false }, pal, .Refresh)
@@ -943,8 +1252,8 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
             .Go => {
                 draw_menu_row(mut v, MenuItemSpec { key: "g_up", label: "Open Parent", shortcut: "Backspace", disabled: s.cwd == "/", destructive: false }, pal, .GoUp)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_home", label: "Home", shortcut: "", disabled: false, destructive: false }, pal, .GoHome)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_trash", label: "Trash", shortcut: "", disabled: false, destructive: false }, pal, .GoTrash)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_proj", label: "Projects", shortcut: "", disabled: false, destructive: false }, pal, .Navigate("${s.home}/Projects/linux"))
-                draw_menu_row(mut v, MenuItemSpec { key: "g_sd", label: "SD Card", shortcut: "", disabled: false, destructive: false }, pal, .Navigate("/sdcard"))
                 draw_menu_sep(mut v, "s1", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_loc", label: "Open Location…", shortcut: "Ctrl+L", disabled: false, destructive: false }, pal, .ToggleLocationMode)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_fnd", label: "Filter Files…", shortcut: "Ctrl+F", disabled: false, destructive: false }, pal, .ToggleSearch)
@@ -959,29 +1268,49 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
 
 priv fn draw_context_menu(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     if s.ctx_target == .None { return }
-    let has_clip = s.clipboard is .Some(_)
+    let has_clip = !s.clipboard.is_empty()
+    let in_trash = is_in_trash(s)
+    let sel_count = s.selected.len()
+    let single_sel = sel_count == 1u64
+    let sel_is_dir = match selected_item(s) {
+        .Some(it) => it.is_dir
+        .None => false
+    }
 
-    draw_floating_menu_shell(mut v, "ctx_menu", s.ctx_x, s.ctx_y, 214.0, pal) { mut v =>
+    draw_floating_menu_shell(mut v, "ctx_menu", s.ctx_x, s.ctx_y, 224.0, pal) { mut v =>
         match s.ctx_target {
             .Item(_) => {
                 draw_menu_row(mut v, MenuItemSpec { key: "c_open", label: "Open", shortcut: "Enter", disabled: false, destructive: false }, pal, .ActivateSelected)
+                if single_sel && sel_is_dir {
+                    draw_menu_row(mut v, MenuItemSpec { key: "c_ntab", label: "Open in New Tab", shortcut: "", disabled: false, destructive: false }, pal, .OpenSelectedInNewTab)
+                }
                 draw_menu_row(mut v, MenuItemSpec { key: "c_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
                 draw_menu_sep(mut v, "s1", pal)
-                draw_menu_row(mut v, MenuItemSpec { key: "c_cut", label: "Cut", shortcut: "Ctrl+X", disabled: false, destructive: false }, pal, .CutSelected)
-                draw_menu_row(mut v, MenuItemSpec { key: "c_copy", label: "Copy", shortcut: "Ctrl+C", disabled: false, destructive: false }, pal, .CopySelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_cut", label: if sel_count > 1u64 { "Cut ($sel_count items)" } else { "Cut" }, shortcut: "Ctrl+X", disabled: false, destructive: false }, pal, .CutSelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_copy", label: if sel_count > 1u64 { "Copy ($sel_count items)" } else { "Copy" }, shortcut: "Ctrl+C", disabled: false, destructive: false }, pal, .CopySelected)
                 draw_menu_row(mut v, MenuItemSpec { key: "c_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
                 draw_menu_sep(mut v, "s2", pal)
-                draw_menu_row(mut v, MenuItemSpec { key: "c_ren", label: "Rename…", shortcut: "F2", disabled: false, destructive: false }, pal, .OpenRenameDialog)
-                draw_menu_row(mut v, MenuItemSpec { key: "c_del", label: "Delete", shortcut: "Del", disabled: false, destructive: true }, pal, .OpenDeleteDialog)
-                draw_menu_sep(mut v, "s3", pal)
-                draw_menu_row(mut v, MenuItemSpec { key: "c_prop", label: "Properties", shortcut: "Alt+Enter", disabled: false, destructive: false }, pal, .OpenPropertiesDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_ren", label: "Rename…", shortcut: "F2", disabled: !single_sel, destructive: false }, pal, .OpenRenameDialog)
+                if in_trash {
+                    draw_menu_row(mut v, MenuItemSpec { key: "c_rest", label: "Restore from Trash", shortcut: "", disabled: false, destructive: false }, pal, .RestoreSelectedFromTrash)
+                } else {
+                    draw_menu_row(mut v, MenuItemSpec { key: "c_trash", label: if sel_count > 1u64 { "Move $sel_count Items to Trash" } else { "Move to Trash" }, shortcut: "Del", disabled: false, destructive: false }, pal, .TrashSelected)
+                }
+                draw_menu_row(mut v, MenuItemSpec { key: "c_del", label: "Delete Permanently…", shortcut: "Shift+Del", disabled: false, destructive: true }, pal, .OpenDeleteDialog)
+                if single_sel {
+                    draw_menu_sep(mut v, "s3", pal)
+                    draw_menu_row(mut v, MenuItemSpec { key: "c_prop", label: "Properties", shortcut: "Alt+Enter", disabled: false, destructive: false }, pal, .OpenPropertiesDialog)
+                }
             }
             .Canvas => {
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_ntab", label: "New Tab Here", shortcut: "Ctrl+T", disabled: false, destructive: false }, pal, .NewTabHere)
+                draw_menu_sep(mut v, "s0", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "bg_dir", label: "Create Folder…", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false }, pal, .OpenNewFolderDialog)
                 draw_menu_row(mut v, MenuItemSpec { key: "bg_doc", label: "Create Document…", shortcut: "", disabled: false, destructive: false }, pal, .OpenNewFileDialog)
                 draw_menu_row(mut v, MenuItemSpec { key: "bg_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
                 draw_menu_sep(mut v, "s1", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "bg_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_all", label: "Select All", shortcut: "Ctrl+A", disabled: s.items.is_empty(), destructive: false }, pal, .SelectAll)
                 draw_menu_sep(mut v, "s2", pal)
                 let hid_lbl = if s.cfg.show_hidden { "✓ Show Hidden Files" } else { "Show Hidden Files" }
                 draw_menu_row(mut v, MenuItemSpec { key: "bg_hid", label: hid_lbl, shortcut: "Ctrl+H", disabled: false, destructive: false }, pal, .ToggleHidden)
@@ -1026,7 +1355,7 @@ priv fn draw_modal(mut v: ui.View<Msg>, key: str, title: str, pal: DesktopPalett
         v.col("center", ui.Box.fill()) { mut v =>
             v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
             v.row("mid", ui.Box { justify: .Center }) { mut v =>
-                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 380.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 390.0 }, h: .Hug, gap: 14.0 }) { mut v =>
                     v.text("dlg_title", title, title_st)
                     body(mut v)
                 }
@@ -1105,14 +1434,41 @@ priv fn draw_dialogs(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 }
             }
         }
-        .ConfirmDelete { target_path, name, is_dir } => {
-            let what = if is_dir { "folder and all of its contents" } else { "file" }
-            draw_modal(mut v, "dlg_del", "Delete “$name”?", pal) { mut v =>
-                v.text("warn", "This will permanently delete the $what.", body_st)
-                v.text("path", target_path, muted_st)
+        .ConfirmDelete { targets } => {
+            let n = targets.len()
+            let title = if n == 1u64 {
+                match targets.get_view(0) {
+                    .Some(t) => "Permanently Delete “${t.name}”?"
+                    .None => "Permanently Delete?"
+                }
+            } else {
+                "Permanently Delete $n Items?"
+            }
+            let detail = if n == 1u64 {
+                match targets.get_view(0) {
+                    .Some(t) => t.path.clone()
+                    .None => ""
+                }
+            } else {
+                "All $n selected items will be removed permanently without Trash."
+            }
+            draw_modal(mut v, "dlg_del", title, pal) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .DialogCancel)
+                v.text("warn", "This cannot be undone.", body_st)
+                v.text("path", trim_label(detail, 56), muted_st)
                 v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
                     draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
-                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Delete", primary: false, danger: true }, pal, .DialogConfirm)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Delete Permanently", primary: false, danger: true }, pal, .DialogConfirm)
+                }
+            }
+        }
+        .ConfirmEmptyTrash => {
+            draw_modal(mut v, "dlg_etrash", "Empty Trash?", pal) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .DialogCancel)
+                v.text("warn", "All items in Trash will be permanently erased.", body_st)
+                v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Empty Trash", primary: false, danger: true }, pal, .DialogConfirm)
                 }
             }
         }
@@ -1149,7 +1505,7 @@ priv fn draw_dialogs(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 v.text("d1", "Native GPU file manager written in Blood.", body_st)
                 v.text("d2", "Theme: ${s.theme_meta.theme_label}", muted_st)
                 v.text("d3", "Icons: ${s.theme_meta.icon_theme}", muted_st)
-                v.text("d4", "Config: thunar.xml + uca.xml + gtk-3.0", muted_st)
+                v.text("d4", "Config: thunar.xml + uca.xml + gtk-3.0 + XDG Trash", muted_st)
                 v.row("btns", ui.Box { justify: .End }) { mut v =>
                     draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Close", primary: true, danger: false }, pal, .DialogCancel)
                 }
@@ -1182,8 +1538,12 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
 
     v.stack("app_stack", ui.Box.fill()) { mut v =>
         v.col("root", ui.Box { h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
-            // Thunar-compatible keyboard shortcuts
             v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+            v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTabHere)
+            v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseActiveTab)
+            v.key(ui.KeyIn.Tab, ui.Mods { cmd: true }, .NextTab)
+            v.key(ui.KeyIn.Tab, ui.Mods { cmd: true, shift: true }, .PrevTab)
+            v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAll)
             v.key(ui.KeyIn.Char { ch: 'h' }, ui.Mods { cmd: true }, .ToggleHidden)
             v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .SetView(.Icons))
             v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .SetView(.Details))
@@ -1200,17 +1560,18 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
             v.key(ui.KeyIn.F { n: 2u8 }, ui.Mods {}, .OpenRenameDialog)
             v.key(ui.KeyIn.F { n: 4u8 }, ui.Mods {}, .OpenTerminalHere)
             v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, .Refresh)
-            v.key(ui.KeyIn.Delete, ui.Mods {}, .OpenDeleteDialog)
+            v.key(ui.KeyIn.Delete, ui.Mods {}, .TrashSelected)
+            v.key(ui.KeyIn.Delete, ui.Mods { shift: true }, .OpenDeleteDialog)
             v.key(ui.KeyIn.Backspace, ui.Mods {}, .GoUp)
             v.key(ui.KeyIn.Left, ui.Mods { opt: true }, .GoBack)
             v.key(ui.KeyIn.Right, ui.Mods { opt: true }, .GoForward)
             v.key(ui.KeyIn.Up, ui.Mods { opt: true }, .GoUp)
             v.key(ui.KeyIn.Enter, ui.Mods { opt: true }, .OpenPropertiesDialog)
             v.key(ui.KeyIn.Enter, ui.Mods {}, .ActivateSelected)
-            v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(1))
-            v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(-1))
-            v.key(ui.KeyIn.Right, ui.Mods {}, .MoveSelection(1))
-            v.key(ui.KeyIn.Left, ui.Mods {}, .MoveSelection(-1))
+            v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelectionVert(1))
+            v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelectionVert(-1))
+            v.key(ui.KeyIn.Right, ui.Mods {}, .MoveSelectionHoriz(1))
+            v.key(ui.KeyIn.Left, ui.Mods {}, .MoveSelectionHoriz(-1))
             v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlays)
 
             if s.cfg.show_menubar {
@@ -1218,16 +1579,20 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
             }
 
             draw_toolbar(s, pal, mut v)
+            draw_tab_bar(s, pal, mut v)
 
-            // Flush edge-to-edge split pane (sidebar | 1px divider | file view)
             v.row("workspace", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
                 draw_sidebar(s, pal, mut v)
                 v.rect("split_div", ui.Box { style: vdiv_st, w: .Fixed { pt: 1.0 }, h: .Fill })
 
                 v.col("main_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    draw_trash_banner(s, pal, mut v)
+
                     if s.items.is_empty() {
                         v.row("empty", ui.Box { style: empty_bg, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                            let msg = if s.filter_query.is_empty() {
+                            let msg = if is_in_trash(s) {
+                                "Trash is empty"
+                            } else if s.filter_query.is_empty() {
                                 "Folder is empty"
                             } else {
                                 "No items matching “${s.filter_query}”"
@@ -1252,34 +1617,54 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // Quiet native statusbar
             if s.cfg.show_statusbar {
                 v.rect("sb_div", ui.Box { style: vdiv_st, w: .Fill, h: .Fixed { pt: 1.0 } })
                 let total = s.items.len()
                 let dirs = count_folders(s.items)
                 let files = total - dirs
-                let left_txt = match selected_item(s) {
-                    .Some(it) => {
-                        let perms = format_mode(it.mode, it.is_dir, it.is_symlink)
-                        if it.is_dir {
-                            "“${it.name}” — Folder — $perms"
-                        } else {
-                            "“${it.name}” (${human_size(it.size)}) — ${type_label(it)} — $perms"
-                        }
+                let sel_n = s.selected.len()
+                let left_txt = if sel_n > 1u64 {
+                    let bytes = selected_total_bytes(s)
+                    if bytes > 0u64 {
+                        "$sel_n items selected (${human_size(bytes)})"
+                    } else {
+                        "$sel_n items selected"
                     }
-                    .None => {
-                        if total == 1 {
-                            "1 item"
-                        } else {
-                            "$total items ($dirs folders, $files files)"
+                } else {
+                    match selected_item(s) {
+                        .Some(it) => {
+                            let perms = format_mode(it.mode, it.is_dir, it.is_symlink)
+                            if it.is_dir {
+                                "“${it.name}” — Folder — $perms"
+                            } else {
+                                "“${it.name}” (${human_size(it.size)}) — ${type_label(it)} — $perms"
+                            }
+                        }
+                        .None => {
+                            if total == 1 {
+                                "1 item"
+                            } else {
+                                "$total items ($dirs folders, $files files)"
+                            }
                         }
                     }
                 }
                 let right_txt = if !s.status.is_empty() {
                     s.status.clone()
-                } else if s.clipboard is .Some(clip) {
-                    let verb = if clip.op == .Cut { "Cut" } else { "Copied" }
-                    "$verb: ${trim_label(clip.name, 20)}"
+                } else if !s.clipboard.is_empty() {
+                    let cn = s.clipboard.len()
+                    let first = s.clipboard.get_cloned(0)
+                    match move first {
+                        .Some(clip) => {
+                            let verb = if clip.op == .Cut { "Cut" } else { "Copied" }
+                            if cn == 1u64 {
+                                "$verb: ${trim_label(clip.name, 20)}"
+                            } else {
+                                "$verb $cn items"
+                            }
+                        }
+                        .None => ""
+                    }
                 } else if s.cfg.show_hidden {
                     "Showing hidden files"
                 } else if s.cfg.view_mode == .Icons && s.cfg.icon_zoom_pct != 100 {
@@ -1318,17 +1703,85 @@ priv fn navigate_to(mut s: AppState, target: str, push_history: bool) {
     }
     s.cwd = norm.clone()
     s.location_draft = norm
-    s.selected = .None
+    clear_selection(mut s)
     s.ctx_target = .None
     s.open_menu = .None
     s.filter_query = ""
     s.search_open = false
     s.status = ""
+    save_active_tab(mut s)
     s.pending.push(.Reload)
+}
+
+priv fn open_new_tab_at(mut s: AppState, target: str) {
+    save_active_tab(mut s)
+    let norm = normalize_dir(target)
+    let tid = s.next_tab_id
+    s.next_tab_id += 1u64
+    s.tabs.push(TabSnapshot {
+        id: tid,
+        cwd: norm,
+        history_back: [],
+        history_fwd: [],
+        filter_query: "",
+    })
+    s.active_tab = s.tabs.len() - 1u64
+    load_active_tab(mut s)
+}
+
+priv fn close_tab_by_id(mut s: AppState, tid: u64, mut cmds: ui.Cmds<Msg>) {
+    save_active_tab(mut s)
+    if s.tabs.len() <= 1u64 {
+        cmds.quit()
+        return
+    }
+    let next_tabs: Vec<TabSnapshot> = []
+    for i in 0..s.tabs.len() {
+        let cur = s.tabs.get(i) catch { NotFound => continue }
+        if cur.id != tid {
+            next_tabs.push(move cur)
+        }
+    }
+    s.tabs = move next_tabs
+    if s.tabs.is_empty() {
+        cmds.quit()
+        return
+    }
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1u64
+    }
+    load_active_tab(mut s)
+}
+
+priv fn step_selection(mut s: AppState, delta: i64) {
+    let n = s.items.len()
+    if n == 0u64 { return }
+    let next: u64 = match s.cursor {
+        .None => 0u64
+        .Some(cur) => {
+            if delta < 0 {
+                let mag = (-delta).to_u64()
+                if cur <= mag { 0u64 } else { cur - mag }
+            } else {
+                let mag = delta.to_u64()
+                if cur + mag >= n { n - 1u64 } else { cur + mag }
+            }
+        }
+    }
+    set_single_selection(mut s, next)
+    s.status = ""
 }
 
 pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
+        .WindowChanged(info) => {
+            if info.w > 0.0 {
+                s.win_w = info.w
+            }
+        }
+        .PollWatch => {
+            s.pending.push(.CheckWatch)
+        }
         .Navigate(path) => navigate_to(mut s, path, true)
         .GoBack => {
             let prev = s.history_back.pop() catch { NotFound => return }
@@ -1347,28 +1800,119 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .GoHome => navigate_to(mut s, s.home.clone(), true)
+        .GoTrash => navigate_to(mut s, trash_files_dir(s.home), true)
         .Refresh => {
             s.open_menu = .None
             s.ctx_target = .None
             s.status = "Reloaded"
             s.pending.push(.Reload)
         }
-        .Select(ix) => {
-            if ix < s.items.len() {
-                s.selected = .Some(ix)
-                s.ctx_target = .None
-                s.open_menu = .None
-                s.status = ""
+        .NewTab(path) => open_new_tab_at(mut s, path)
+        .NewTabHere => open_new_tab_at(mut s, s.cwd.clone())
+        .CloseTab(tid) => close_tab_by_id(mut s, tid, mut cmds)
+        .CloseActiveTab => {
+            ensure_tabs_initialized(mut s)
+            if s.active_tab < s.tabs.len() {
+                let tid = s.tabs[s.active_tab].id
+                close_tab_by_id(mut s, tid, mut cmds)
+            } else {
+                cmds.quit()
+            }
+        }
+        .SelectTab(ix) => {
+            save_active_tab(mut s)
+            if ix < s.tabs.len() && ix != s.active_tab {
+                s.active_tab = ix
+                load_active_tab(mut s)
+            }
+        }
+        .NextTab => {
+            save_active_tab(mut s)
+            let n = s.tabs.len()
+            if n > 1u64 {
+                s.active_tab = (s.active_tab + 1u64) % n
+                load_active_tab(mut s)
+            }
+        }
+        .PrevTab => {
+            save_active_tab(mut s)
+            let n = s.tabs.len()
+            if n > 1u64 {
+                s.active_tab = if s.active_tab == 0u64 { n - 1u64 } else { s.active_tab - 1u64 }
+                load_active_tab(mut s)
+            }
+        }
+        .OpenSelectedInNewTab => {
+            s.ctx_target = .None
+            s.open_menu = .None
+            if selected_item(s) is .Some(it) {
+                if it.is_dir {
+                    open_new_tab_at(mut s, it.path)
+                }
+            }
+        }
+        .ClickItem { idx, ctrl, shift } => {
+            if idx >= s.items.len() { return }
+            s.ctx_target = .None
+            s.open_menu = .None
+            s.status = ""
+            if shift {
+                let start_anchor = s.anchor ?? idx
+                let lo = if start_anchor < idx { start_anchor } else { idx }
+                let hi = if start_anchor > idx { start_anchor } else { idx }
+                let range: Vec<u64> = []
+                for k in lo..=hi {
+                    range.push(k)
+                }
+                s.selected = move range
+                s.cursor = .Some(idx)
+                if s.anchor is .None {
+                    s.anchor = .Some(idx)
+                }
+            } else if ctrl {
+                if is_idx_selected(s.selected, idx) {
+                    let kept: Vec<u64> = []
+                    for i in 0..s.selected.len() {
+                        if s.selected.get_cloned(i) is .Some(v) {
+                            if v != idx { kept.push(v) }
+                        }
+                    }
+                    s.selected = move kept
+                    s.cursor = if !s.selected.is_empty() { s.selected.get_cloned(s.selected.len() - 1u64) } else { .None }
+                } else {
+                    s.selected.push(idx)
+                    s.anchor = .Some(idx)
+                    s.cursor = .Some(idx)
+                }
+            } else {
+                set_single_selection(mut s, idx)
+            }
+        }
+        .SelectAll => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let all: Vec<u64> = []
+            for i in 0..s.items.len() {
+                all.push(i)
+            }
+            s.selected = move all
+            if !s.items.is_empty() {
+                s.anchor = .Some(0u64)
+                s.cursor = .Some(s.items.len() - 1u64)
             }
         }
         .ClearSelection => {
-            s.selected = .None
+            clear_selection(mut s)
             s.ctx_target = .None
             s.open_menu = .None
         }
         .OpenItemContext { idx, x, y } => {
             if idx < s.items.len() {
-                s.selected = .Some(idx)
+                if !is_idx_selected(s.selected, idx) {
+                    set_single_selection(mut s, idx)
+                } else {
+                    s.cursor = .Some(idx)
+                }
                 s.ctx_target = .Item(idx)
                 s.ctx_x = x
                 s.ctx_y = y
@@ -1383,7 +1927,7 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Activate(ix) => {
             let .Some(it) = s.items.get_cloned(ix) else { return }
-            s.selected = .Some(ix)
+            set_single_selection(mut s, ix)
             s.open_menu = .None
             s.ctx_target = .None
             if it.is_dir {
@@ -1394,7 +1938,7 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .ActivateSelected => {
-            let .Some(ix) = s.selected else { return }
+            let .Some(ix) = primary_selected_idx(s) else { return }
             cmds.send(Msg.Activate(ix))
         }
         .ToggleMenu(m) => {
@@ -1433,18 +1977,21 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.search_open = !s.search_open
             if !s.search_open && !s.filter_query.is_empty() {
                 s.filter_query = ""
+                save_active_tab(mut s)
                 s.pending.push(.Reload)
             }
         }
         .FilterInput(txt) => {
             s.filter_query = move txt
-            s.selected = .None
+            clear_selection(mut s)
+            save_active_tab(mut s)
             s.pending.push(.Reload)
         }
         .ClearFilter => {
             s.search_open = false
             if !s.filter_query.is_empty() {
                 s.filter_query = ""
+                save_active_tab(mut s)
                 s.pending.push(.Reload)
             }
         }
@@ -1501,30 +2048,65 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.sort_asc = true
             }
             sort_items(mut s.items, s.sort_by, s.sort_asc)
+            clear_selection(mut s)
         }
         .CopySelected => {
             s.open_menu = .None
             s.ctx_target = .None
-            let .Some(it) = selected_item(s) else { return }
-            s.status = "Copied “${it.name}”"
-            s.clipboard = .Some(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Copy })
+            let items = selected_items_list(s)
+            if items.is_empty() { return }
+            let clips: Vec<ClipboardItem> = []
+            for i in 0..items.len() {
+                if items.get_cloned(i) is .Some(it) {
+                    clips.push(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Copy })
+                }
+            }
+            let n = clips.len()
+            s.status = if n == 1u64 {
+                match clips.get_view(0) {
+                    .Some(c) => "Copied “${c.name}”"
+                    .None => "Copied"
+                }
+            } else {
+                "Copied $n items"
+            }
+            s.clipboard = move clips
         }
         .CutSelected => {
             s.open_menu = .None
             s.ctx_target = .None
-            let .Some(it) = selected_item(s) else { return }
-            s.status = "Cut “${it.name}”"
-            s.clipboard = .Some(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Cut })
+            let items = selected_items_list(s)
+            if items.is_empty() { return }
+            let clips: Vec<ClipboardItem> = []
+            for i in 0..items.len() {
+                if items.get_cloned(i) is .Some(it) {
+                    clips.push(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Cut })
+                }
+            }
+            let n = clips.len()
+            s.status = if n == 1u64 {
+                match clips.get_view(0) {
+                    .Some(c) => "Cut “${c.name}”"
+                    .None => "Cut"
+                }
+            } else {
+                "Cut $n items"
+            }
+            s.clipboard = move clips
         }
         .PasteHere => {
             s.open_menu = .None
             s.ctx_target = .None
-            let clip_opt = s.clipboard.clone()
-            let .Some(clip) = move clip_opt else { return }
-            if clip.op == .Cut {
-                s.clipboard = .None
+            if s.clipboard.is_empty() { return }
+            let is_cut = match s.clipboard.get_view(0) {
+                .Some(c) => c.op == .Cut
+                .None => false
             }
-            s.pending.push(.Paste { clip: move clip })
+            let clips = s.clipboard.clone()
+            if is_cut {
+                s.clipboard = []
+            }
+            s.pending.push(.PasteBatch { clips: move clips })
         }
         .OpenNewFolderDialog => {
             s.open_menu = .None
@@ -1539,14 +2121,60 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenRenameDialog => {
             s.open_menu = .None
             s.ctx_target = .None
+            if s.selected.len() != 1u64 { return }
             let .Some(it) = selected_item(s) else { return }
             s.dialog = .Rename { target_path: it.path, old_name: it.name.clone(), name: it.name }
+        }
+        .TrashSelected => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let items = selected_items_list(s)
+            if items.is_empty() { return }
+            let targets: Vec<DeleteTarget> = []
+            for i in 0..items.len() {
+                if items.get_cloned(i) is .Some(it) {
+                    targets.push(DeleteTarget { path: it.path, name: it.name, is_dir: it.is_dir })
+                }
+            }
+            if is_in_trash(s) {
+                s.dialog = .ConfirmDelete { targets: move targets }
+            } else {
+                s.pending.push(.TrashItems { targets: move targets })
+            }
+        }
+        .RestoreSelectedFromTrash => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            if !is_in_trash(s) { return }
+            let items = selected_items_list(s)
+            if items.is_empty() { return }
+            let names: Vec<str> = []
+            for i in 0..items.len() {
+                if items.get_cloned(i) is .Some(it) {
+                    names.push(it.name)
+                }
+            }
+            s.pending.push(.RestoreTrashItems { names: move names })
+        }
+        .OpenEmptyTrashDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            if is_in_trash(s) && !s.items.is_empty() {
+                s.dialog = .ConfirmEmptyTrash
+            }
         }
         .OpenDeleteDialog => {
             s.open_menu = .None
             s.ctx_target = .None
-            let .Some(it) = selected_item(s) else { return }
-            s.dialog = .ConfirmDelete { target_path: it.path, name: it.name, is_dir: it.is_dir }
+            let items = selected_items_list(s)
+            if items.is_empty() { return }
+            let targets: Vec<DeleteTarget> = []
+            for i in 0..items.len() {
+                if items.get_cloned(i) is .Some(it) {
+                    targets.push(DeleteTarget { path: it.path, name: it.name, is_dir: it.is_dir })
+                }
+            }
+            s.dialog = .ConfirmDelete { targets: move targets }
         }
         .OpenPropertiesDialog => {
             s.open_menu = .None
@@ -1591,8 +2219,11 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                         s.pending.push(.RenameItem { old_path: target_path, new_name: clean })
                     }
                 }
-                .ConfirmDelete { target_path, is_dir, .. } => {
-                    s.pending.push(.DeleteItem { path: target_path, is_dir: is_dir })
+                .ConfirmDelete { targets } => {
+                    s.pending.push(.DeleteItems { targets: move targets })
+                }
+                .ConfirmEmptyTrash => {
+                    s.pending.push(.EmptyTrash)
                 }
                 _ => {}
             }
@@ -1616,7 +2247,7 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.ctx_target = .None
             let cmd = match s.cfg.custom_actions.get_view(0) {
                 .Some(act) => act.command.clone()
-                .None => "kitty --directory %f"
+                .None => "bloodterm --directory %f"
             }
             let target = match selected_item(s) {
                 .Some(it) => if it.is_dir { it.path } else { s.cwd.clone() }
@@ -1626,13 +2257,7 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pending.push(.RunCustomAction { cmd: cmd, target: target })
         }
         .AddCurrentBookmark => {
-            let parts = s.cwd.split("/")
-            let raw_lbl = if !parts.is_empty() {
-                parts.get_cloned(parts.len() - 1) ?? s.cwd.clone()
-            } else {
-                s.cwd.clone()
-            }
-            let label = if raw_lbl.is_empty() { "/" } else { raw_lbl }
+            let label = folder_label_for(s.cwd, s.home)
             let dup = false
             for i in 0..s.cfg.bookmarks.len() {
                 let .Some(bm) = s.cfg.bookmarks.get_view(i) else { continue }
@@ -1646,28 +2271,23 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.status = "Already bookmarked"
             }
         }
-        .MoveSelection(delta) => {
-            let n = s.items.len()
-            if n == 0 { return }
-            let next: u64 = match s.selected {
-                .None => 0u64
-                .Some(cur) => {
-                    if delta < 0 {
-                        if cur == 0 { 0u64 } else { cur - 1 }
-                    } else {
-                        if cur + 1 >= n { n - 1 } else { cur + 1 }
-                    }
-                }
+        .MoveSelectionHoriz(delta) => {
+            step_selection(mut s, delta)
+        }
+        .MoveSelectionVert(dir) => {
+            let step: i64 = if s.cfg.view_mode == .Icons {
+                icon_grid_cols(s.win_w, s.cfg.sidebar_w, s.cfg.icon_zoom_pct).to_i64() * dir
+            } else {
+                dir
             }
-            s.selected = .Some(next)
-            s.status = ""
+            step_selection(mut s, step)
         }
         .Quit => cmds.quit()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Host Side-Effect Loop (Fs, Process, GPU SVG Icon Atlas)
+// Host Side-Effect Loop (Fs, Clock, Process, GPU SVG Icon Atlas)
 // ---------------------------------------------------------------------------
 
 priv fn save_gtk_bookmarks(home: str, bms: Vec<Bookmark>) -> bool
@@ -1692,20 +2312,37 @@ priv fn save_gtk_bookmarks(home: str, bms: Vec<Bookmark>) -> bool
 priv fn reload_dir(mut s: AppState)
     needs { std.sys.Fs }
 {
+    if is_in_trash(s) {
+        let mk = try { std.sys.Fs.make_dir_all(s.cwd)? }
+        if mk.is_err() {
+            s.status = "Could not initialize Trash"
+        }
+    }
+    s.dir_mtime = dir_mtime_ns(s.cwd)
     let res = try { list_directory(s.cwd, s.cfg.show_hidden, s.sort_by, s.sort_asc, s.filter_query)? }
     match move res {
         .Ok(list) => {
             s.items = move list
-            if s.selected is .Some(ix) {
-                if ix >= s.items.len() {
-                    s.selected = .None
+            let kept: Vec<u64> = []
+            for i in 0..s.selected.len() {
+                if s.selected.get_cloned(i) is .Some(ix) {
+                    if ix < s.items.len() {
+                        kept.push(ix)
+                    }
                 }
+            }
+            s.selected = move kept
+            if s.cursor is .Some(c) {
+                if c >= s.items.len() { s.cursor = .None }
+            }
+            if s.anchor is .Some(a) {
+                if a >= s.items.len() { s.anchor = .None }
             }
         }
         .Err(_) => {
             s.status = "Could not read ${s.cwd}"
             s.items = []
-            s.selected = .None
+            clear_selection(mut s)
         }
     }
 }
@@ -1726,29 +2363,44 @@ priv fn upload_icons_for_state(mut r: ui.app.Runner<Win, Msg>, mut s: AppState)
 }
 
 priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
-    needs { std.sys.Fs, std.sys.Process, ui.WindowHost }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost }
 {
     if s.pending.is_empty() { return false }
     let actions = std.mem.replace(mut s.pending, [])
     let need_reload = false
     let need_theme = false
+    let changed = false
 
     for i in 0..actions.len() {
         let act = actions.get(i) catch { NotFound => continue }
         match move act {
-            .Reload => need_reload = true
-            .ReloadTheme => need_theme = true
+            .Reload => { need_reload = true; changed = true }
+            .ReloadTheme => { need_theme = true; changed = true }
+            .CheckWatch => {
+                let dm = dir_mtime_ns(s.cwd)
+                if dm != s.dir_mtime {
+                    need_reload = true
+                    changed = true
+                }
+                let ts = theme_mtime_stamp(s.home, s.theme_meta.gtk_theme)
+                if ts != s.theme_stamp {
+                    need_theme = true
+                    changed = true
+                }
+            }
             .OpenExternal { path } => {
                 let res = try { open_with_system(path, s.cwd)? }
                 if res.is_err() {
                     s.status = "Failed to open file"
                 }
+                changed = true
             }
             .RunCustomAction { cmd, target } => {
                 let res = try { run_uca_command(cmd, target, s.cwd)? }
                 if res.is_err() {
                     s.status = "Failed to launch action"
                 }
+                changed = true
             }
             .CreateFolder { name } => {
                 let res = try { create_folder(s.cwd, name)? }
@@ -1758,6 +2410,7 @@ priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
                 } else {
                     s.status = "Could not create “$name”"
                 }
+                changed = true
             }
             .CreateFile { name } => {
                 let res = try { create_empty_file(s.cwd, name)? }
@@ -1767,60 +2420,127 @@ priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
                 } else {
                     s.status = "Could not create “$name”"
                 }
+                changed = true
             }
             .RenameItem { old_path, new_name } => {
                 let res = try { rename_item(old_path, new_name)? }
                 if res.is_ok() {
                     s.status = "Renamed to “$new_name”"
-                    s.selected = .None
+                    clear_selection(mut s)
                     need_reload = true
                 } else {
                     s.status = "Rename failed"
                 }
+                changed = true
             }
-            .DeleteItem { path, is_dir } => {
-                let res = try { delete_item(path, is_dir)? }
-                if res.is_ok() {
-                    s.status = "Deleted item"
-                    s.selected = .None
-                    need_reload = true
-                } else {
-                    s.status = "Delete failed"
+            .TrashItems { targets } => {
+                let ok_n: u64 = 0u64
+                for ti in 0..targets.len() {
+                    let .Some(t) = targets.get_cloned(ti) else { continue }
+                    let res = try { move_to_trash(s.home, t.path, t.is_dir)? }
+                    if res.is_ok() { ok_n += 1u64 }
                 }
+                clear_selection(mut s)
+                s.status = if ok_n == 0u64 {
+                    "Could not move to Trash"
+                } else if ok_n == 1u64 {
+                    "Moved 1 item to Trash"
+                } else {
+                    "Moved $ok_n items to Trash"
+                }
+                need_reload = true
+                changed = true
             }
-            .Paste { clip } => {
-                let res = try { paste_item(clip, s.cwd)? }
-                if res.is_ok() {
-                    s.status = "Pasted successfully"
-                    need_reload = true
-                } else {
-                    s.status = "Paste failed"
+            .RestoreTrashItems { names } => {
+                let ok_n: u64 = 0u64
+                for ni in 0..names.len() {
+                    let .Some(nm) = names.get_cloned(ni) else { continue }
+                    let res = try { restore_from_trash(s.home, nm)? }
+                    if res is .Ok(.Some(_)) { ok_n += 1u64 }
                 }
+                clear_selection(mut s)
+                s.status = if ok_n == 0u64 {
+                    "Restore failed (missing .trashinfo)"
+                } else if ok_n == 1u64 {
+                    "Restored 1 item from Trash"
+                } else {
+                    "Restored $ok_n items from Trash"
+                }
+                need_reload = true
+                changed = true
+            }
+            .EmptyTrash => {
+                let res = try { empty_trash(s.home)? }
+                clear_selection(mut s)
+                match move res {
+                    .Ok(n) => s.status = "Emptied Trash ($n removed)"
+                    .Err(_) => s.status = "Failed to empty Trash"
+                }
+                need_reload = true
+                changed = true
+            }
+            .DeleteItems { targets } => {
+                let ok_n: u64 = 0u64
+                for ti in 0..targets.len() {
+                    let .Some(t) = targets.get_cloned(ti) else { continue }
+                    let res = try { delete_item(t.path, t.is_dir)? }
+                    if res.is_ok() { ok_n += 1u64 }
+                }
+                clear_selection(mut s)
+                s.status = if ok_n == 0u64 {
+                    "Delete failed"
+                } else if ok_n == 1u64 {
+                    "Deleted 1 item"
+                } else {
+                    "Deleted $ok_n items"
+                }
+                need_reload = true
+                changed = true
+            }
+            .PasteBatch { clips } => {
+                let ok_n: u64 = 0u64
+                for ci in 0..clips.len() {
+                    let .Some(c) = clips.get_cloned(ci) else { continue }
+                    let res = try { paste_item(c, s.cwd)? }
+                    if res.is_ok() { ok_n += 1u64 }
+                }
+                s.status = if ok_n == 0u64 {
+                    "Paste failed"
+                } else if ok_n == 1u64 {
+                    "Pasted 1 item"
+                } else {
+                    "Pasted $ok_n items"
+                }
+                need_reload = true
+                changed = true
             }
             .SaveBookmark { .. } => {
                 if !save_gtk_bookmarks(s.home, s.cfg.bookmarks) {
                     s.status = "Could not save bookmarks"
                 }
+                changed = true
             }
         }
     }
 
     if need_theme {
         s.theme_meta = load_desktop_theme(s.home)
+        s.theme_stamp = theme_mtime_stamp(s.home, s.theme_meta.gtk_theme)
         upload_icons_for_state(mut r, mut s)
     }
     if need_reload {
         reload_dir(mut s)
     }
-    true
+    changed
 }
 
 priv fn run_app() -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost }
 {
     let home = std.sys.Env.var("HOME") ?? "/"
     let cfg = load_thunar_config(home)
     let theme_meta = load_desktop_theme(home)
+    let theme_stamp = theme_mtime_stamp(home, theme_meta.gtk_theme)
     let args = std.os.args()
     let start_dir = if !args.is_empty() {
         let arg = args.get_cloned(0) ?? home.clone()
@@ -1828,14 +2548,18 @@ priv fn run_app() -> u8
     } else {
         home.clone()
     }
+    let init_w = cfg.window_w
 
     let state = AppState {
         home: home,
         cwd: start_dir.clone(),
         cfg: move cfg,
         theme_meta: move theme_meta,
+        theme_stamp: theme_stamp,
+        win_w: init_w,
         location_draft: start_dir,
     }
+    ensure_tabs_initialized(mut state)
     reload_dir(mut state)
 
     let r = ui.app.Runner.open<Win, Msg>()
@@ -1866,14 +2590,17 @@ pub fn main() -> u8 {
     }
 }
 
-test "renders BloodFile Icon, Details, Menus, Context Menu, and Dialogs headlessly" {
+test "renders BloodFile Multi-Select, Tabs, Trash Banner, Menus, and Dialogs headlessly" {
     provide { std.sys.MemFs() } {
-        std.sys.Fs.make_dir_all("/root/Projects/linux")?
-        std.sys.write_text("/root/hello.blood", "namespace hello")?
+        std.sys.Fs.make_dir_all("/home/u/Projects/linux")?
+        std.sys.write_text("/home/u/a.blood", "namespace a")?
+        std.sys.write_text("/home/u/b.txt", "hello")?
+        std.sys.write_text("/home/u/c.md", "notes")?
+        std.sys.write_text("/home/u/d.rs", "fn main() {}")?
 
         let s = AppState {
-            home: "/root",
-            cwd: "/root",
+            home: "/home/u",
+            cwd: "/home/u",
             cfg: default_config(),
             theme_meta: ThemeMeta {
                 gtk_theme: "KimSystem-GTK-B",
@@ -1881,26 +2608,61 @@ test "renders BloodFile Icon, Details, Menus, Context Menu, and Dialogs headless
                 theme_label: "NERV Magi (dark)",
                 palette: default_dark_palette(),
             },
-            location_draft: "/root",
+            theme_stamp: (0, 0),
+            win_w: 760.0,
+            location_draft: "/home/u",
         }
+        ensure_tabs_initialized(mut s)
         reload_dir(mut s)
-        assert s.items.len() == 2
+        assert s.items.len() == 5
 
-        let w = ui.Scene.open<Msg>(512, 700.0, 540.0)
+        let w = ui.Scene.open<Msg>(512, 760.0, 540.0)
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
 
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, .ToggleMenu(.File), mut cmds)
+        // Multi-select: click 0, Shift+Click 2 -> selects 0, 1, 2; Ctrl+Click 1 -> removes 1
+        on(mut s, .ClickItem { idx: 0, ctrl: false, shift: false }, mut cmds)
+        on(mut s, .ClickItem { idx: 2, ctrl: false, shift: true }, mut cmds)
+        assert s.selected.len() == 3u64
+        on(mut s, .ClickItem { idx: 1, ctrl: true, shift: false }, mut cmds)
+        assert s.selected.len() == 2u64
+
+        // Batch copy + multi-item context menu
+        on(mut s, .CopySelected, mut cmds)
+        assert s.clipboard.len() == 2u64
+        on(mut s, .OpenItemContext { idx: 0, x: 240.0, y: 180.0 }, mut cmds)
+        assert s.selected.len() == 2u64
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
 
+        // Grid-aware vertical movement in Icon View
+        on(mut s, .ClickItem { idx: 0, ctrl: false, shift: false }, mut cmds)
+        let cols = icon_grid_cols(s.win_w, s.cfg.sidebar_w, s.cfg.icon_zoom_pct)
+        on(mut s, .MoveSelectionVert(1), mut cmds)
+        assert s.cursor == .Some(if cols >= 5u64 { 4u64 } else { cols })
+
+        // Tabs: open second tab, switch back, render tab bar
+        on(mut s, .NewTab("/home/u/Projects/linux"), mut cmds)
+        assert s.tabs.len() == 2u64
+        assert s.active_tab == 1u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        on(mut s, .PrevTab, mut cmds)
+        assert s.active_tab == 0u64
+
+        // Trash view banner + Details view + Delete confirmation dialog
+        on(mut s, .GoTrash, mut cmds)
+        reload_dir(mut s)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        on(mut s, .GoHome, mut cmds)
+        reload_dir(mut s)
+        on(mut s, .SelectAll, mut cmds)
+        assert s.selected.len() == 5u64
         on(mut s, .SetView(.Details), mut cmds)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
 
-        on(mut s, .OpenItemContext { idx: 0, x: 240.0, y: 180.0 }, mut cmds)
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
-
-        on(mut s, .OpenPropertiesDialog, mut cmds)
+        on(mut s, .OpenDeleteDialog, mut cmds)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
     }
 }

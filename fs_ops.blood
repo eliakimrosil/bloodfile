@@ -353,13 +353,253 @@ pub fn paste_item(clip: ClipboardItem, dst_dir: str) -> str
     let dest = unique_dest(dst_dir, clip.name)
     match clip.op {
         .Cut => {
-            std.sys.Fs.rename(clip.path, dest)?
+            let moved = try { std.sys.Fs.rename(clip.path, dest)? }
+            if moved.is_err() {
+                copy_recursive(clip.path, dest, 0)?
+                delete_item(clip.path, clip.is_dir)?
+            }
         }
         .Copy => {
             copy_recursive(clip.path, dest, 0)?
         }
     }
     dest
+}
+
+pub fn dir_mtime_ns(path: str) -> i64
+    needs { std.sys.Fs }
+{
+    match try { std.sys.Fs.lstat(path)? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+}
+
+pub fn trash_files_dir(home: str) -> str {
+    "$home/.local/share/Trash/files"
+}
+
+pub fn trash_info_dir(home: str) -> str {
+    "$home/.local/share/Trash/info"
+}
+
+priv fn hex_upper_char(n: u8) -> u8 {
+    let lo = n & 15u8
+    if lo < 10u8 { 48u8 + lo } else { 65u8 + (lo - 10u8) }
+}
+
+priv fn from_hex_byte(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn url_encode_trash_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper_char(b >> 4u8))
+            out.push_byte(hex_upper_char(b & 15u8))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => path.clone() }
+}
+
+pub fn url_decode_trash_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = from_hex_byte(raw.byte(i + 1u64))
+            let h2 = from_hex_byte(raw.byte(i + 2u64))
+            if h1 is .Some(a) {
+                if h2 is .Some(c) {
+                    out.push_byte((a << 4u8) | c)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn pad2(v: u8) -> str {
+    if v < 10u8 { "0$v" } else { "$v" }
+}
+
+priv fn pad4_year(y: i32) -> str {
+    if y < 0 {
+        "1970"
+    } else if y < 10 {
+        "000$y"
+    } else if y < 100 {
+        "00$y"
+    } else if y < 1000 {
+        "0$y"
+    } else {
+        "$y"
+    }
+}
+
+priv fn trash_deletion_date() -> str
+    needs { std.sys.Clock }
+{
+    let ts = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(ts) catch { std.sys.IoError { .. } => 0 }
+    let dt = std.time.at_offset(ts, off)
+    let y = pad4_year(dt.date.year)
+    let mo = pad2(dt.date.month)
+    let d = pad2(dt.date.day)
+    let h = pad2(dt.time.hour)
+    let mi = pad2(dt.time.minute)
+    let s = pad2(dt.time.second)
+    "$y-$mo-${d}T$h:$mi:$s"
+}
+
+priv fn base_name_of(path: str) -> str {
+    let trimmed = if path.len() > 1u64 && path.ends_with("/") {
+        path[0..path.len() - 1u64].clone()
+    } else {
+        path.clone()
+    }
+    let parts = trimmed.split("/")
+    if parts.is_empty() { return trimmed }
+    let tail = parts.get_cloned(parts.len() - 1u64) ?? trimmed
+    if tail.is_empty() { "item" } else { tail }
+}
+
+priv fn unique_trash_name(files_dir: str, info_dir: str, base: str) -> str
+    needs { std.sys.Fs }
+{
+    let f0 = std.path.join(files_dir, base)
+    let i0 = std.path.join(info_dir, "$base.trashinfo")
+    let ex_f0 = std.sys.Fs.exists(f0) catch { std.sys.IoError { .. } => false }
+    let ex_i0 = std.sys.Fs.exists(i0) catch { std.sys.IoError { .. } => false }
+    if !ex_f0 && !ex_i0 { return base.clone() }
+
+    for n in 1u64..1000u64 {
+        let cand = "$base.$n"
+        let fp = std.path.join(files_dir, cand)
+        let ip = std.path.join(info_dir, "$cand.trashinfo")
+        let exf = std.sys.Fs.exists(fp) catch { std.sys.IoError { .. } => false }
+        let exi = std.sys.Fs.exists(ip) catch { std.sys.IoError { .. } => false }
+        if !exf && !exi { return cand }
+    }
+    "$base.trash"
+}
+
+pub fn move_to_trash(home: str, src_path: str, is_dir: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let fdir = trash_files_dir(home)
+    let idir = trash_info_dir(home)
+    std.sys.Fs.make_dir_all(fdir)?
+    std.sys.Fs.make_dir_all(idir)?
+
+    let base = base_name_of(src_path)
+    let tname = unique_trash_name(fdir, idir, base)
+    let dest = std.path.join(fdir, tname)
+    let info_path = std.path.join(idir, "$tname.trashinfo")
+    let enc = url_encode_trash_path(src_path)
+    let when = trash_deletion_date()
+    let info_txt = "[Trash Info]\nPath=$enc\nDeletionDate=$when\n"
+    std.sys.write_text(info_path, info_txt)?
+
+    let moved = try { std.sys.Fs.rename(src_path, dest)? }
+    if moved.is_err() {
+        copy_recursive(src_path, dest, 0)?
+        delete_item(src_path, is_dir)?
+    }
+    dest
+}
+
+pub fn restore_from_trash(home: str, trashed_name: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fdir = trash_files_dir(home)
+    let idir = trash_info_dir(home)
+    let src = std.path.join(fdir, trashed_name)
+    let info_path = std.path.join(idir, "$trashed_name.trashinfo")
+    let info_txt = std.sys.Fs.read_text(info_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+
+    let orig_raw = ""
+    let lines = info_txt.lines()
+    for i in 0..lines.len() {
+        let .Some(lv) = lines.get_view(i) else { continue }
+        let line = lv.clone().trim()
+        if line.starts_with("Path=") {
+            orig_raw = line[5..line.len()].clone()
+            break
+        }
+    }
+    if orig_raw.is_empty() { return .None }
+    let orig_path = url_decode_trash_path(orig_raw)
+    let target_dir = parent_dir(orig_path)
+    let target_name = base_name_of(orig_path)
+    std.sys.Fs.make_dir_all(target_dir)?
+    let dest = unique_dest(target_dir, target_name)
+
+    let st = std.sys.Fs.lstat(src)?
+    let is_dir = st.kind == .Dir
+    let moved = try { std.sys.Fs.rename(src, dest)? }
+    if moved.is_err() {
+        copy_recursive(src, dest, 0)?
+        delete_item(src, is_dir)?
+    }
+    if std.sys.Fs.exists(info_path)? {
+        std.sys.Fs.remove(info_path)?
+    }
+    .Some(dest)
+}
+
+pub fn empty_trash(home: str) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fdir = trash_files_dir(home)
+    let idir = trash_info_dir(home)
+    let count: u64 = 0u64
+    if try { std.sys.Fs.exists(fdir)? } is .Ok(true) {
+        let kids = std.sys.Fs.list(fdir)?
+        for i in 0..kids.len() {
+            let .Some(k) = kids.get_view(i) else { continue }
+            let full = std.path.join(fdir, k.name.clone())
+            delete_item(full, k.kind == .Dir)?
+            count += 1u64
+        }
+    }
+    if try { std.sys.Fs.exists(idir)? } is .Ok(true) {
+        let ikids = std.sys.Fs.list(idir)?
+        for i in 0..ikids.len() {
+            let .Some(k) = ikids.get_view(i) else { continue }
+            let full = std.path.join(idir, k.name.clone())
+            delete_item(full, k.kind == .Dir)?
+        }
+    }
+    count
 }
 
 pub fn create_folder(dir: str, name: str) -> str
@@ -497,5 +737,36 @@ test "lists, sorts folders first, filters hidden, and copies/renames/deletes in 
 
         let crumbs = breadcrumbs("/root/Projects/linux")
         assert crumbs.len() == 4
+    }
+}
+
+test "moves files to XDG Trash, writes .trashinfo, restores, and empties in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/u/docs")?
+        std.sys.write_text("/home/u/docs/my report.txt", "hello trash")?
+
+        let trashed = move_to_trash("/home/u", "/home/u/docs/my report.txt", false)?
+        assert trashed == "/home/u/.local/share/Trash/files/my report.txt"
+        assert !std.sys.Fs.exists("/home/u/docs/my report.txt")?
+        assert std.sys.Fs.exists(trashed)?
+        let info = std.sys.Fs.read_text("/home/u/.local/share/Trash/info/my report.txt.trashinfo")?
+        assert info.contains("Path=/home/u/docs/my%20report.txt")
+        assert info.contains("DeletionDate=")
+
+        // Second file with same name gets .1 collision suffix
+        std.sys.write_text("/home/u/docs/my report.txt", "second")?
+        let trashed2 = move_to_trash("/home/u", "/home/u/docs/my report.txt", false)?
+        assert trashed2 == "/home/u/.local/share/Trash/files/my report.txt.1"
+
+        // Restore first file back to original path
+        let restored = restore_from_trash("/home/u", "my report.txt")?
+        assert restored == .Some("/home/u/docs/my report.txt")
+        assert std.sys.Fs.exists("/home/u/docs/my report.txt")?
+
+        // Empty remaining item in Trash
+        let removed = empty_trash("/home/u")?
+        assert removed == 1u64
+        let left = std.sys.Fs.list("/home/u/.local/share/Trash/files")?
+        assert left.is_empty()
     }
 }

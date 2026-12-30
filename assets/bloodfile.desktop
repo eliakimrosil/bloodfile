@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=BloodFile
+GenericName=File Manager
+Comment=Native GPU file manager written in Blood using your Thunar config
+Exec=bloodfile %F
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;

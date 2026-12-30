@@ -235,6 +235,23 @@ pub fn load_desktop_theme(home: str) -> ThemeMeta
     }
 }
 
+pub fn theme_mtime_stamp(home: str, gtk_theme: str) -> (i64, i64)
+    needs { std.sys.Fs }
+{
+    let m1: i64 = match try { std.sys.Fs.lstat("$home/.config/gtk-3.0/settings.ini")? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+    let m2: i64 = match try { std.sys.Fs.lstat("$home/.local/share/themes/$gtk_theme/gtk-3.0/gtk.css")? } {
+        .Ok(st) => st.modified.ns
+        .Err(_) => match try { std.sys.Fs.lstat("/usr/share/themes/$gtk_theme/gtk-3.0/gtk.css")? } {
+            .Ok(st2) => st2.modified.ns
+            .Err(_) => 0
+        }
+    }
+    (m1, m2)
+}
+
 test "parses KimSystem GTK3 Openbox palette in MemFs" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/root/.config/gtk-3.0")?

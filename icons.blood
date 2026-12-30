@@ -36,6 +36,7 @@ pub struct IconAtlas {
     pub place_drive: ui.ImageId = ui.ImageId.none(),
     pub place_sd: ui.ImageId = ui.ImageId.none(),
     pub place_star: ui.ImageId = ui.ImageId.none(),
+    pub place_trash: ui.ImageId = ui.ImageId.none(),
 }
 
 pub fn IconAtlas.empty() -> IconAtlas {
@@ -192,6 +193,7 @@ pub fn load_icon_atlas(
         place_drive: load_symbolic_icon(mut win, "devices/drive-harddisk-symbolic.svg", generic_arrow_svg("M2 4h12v8H2V4z"), fg_hex, 32u64),
         place_sd: load_symbolic_icon(mut win, "devices/drive-removable-media-symbolic.svg", generic_arrow_svg("M4 2h8v12H4V2z"), fg_hex, 32u64),
         place_star: load_symbolic_icon(mut win, "places/user-bookmarks-symbolic.svg", generic_arrow_svg("M8 2l2 4 4 .6-3 3 .7 4.4L8 12l-3.7 2 .7-4.4-3-3L6 6l2-4z"), fg_hex, 32u64),
+        place_trash: load_symbolic_icon(mut win, "places/user-trash-symbolic.svg", generic_arrow_svg("M5 2h6v1h3v2H2V3h3V2zm-1 4h8l-.7 8H4.7L4 6z"), fg_hex, 32u64),
     }
     atlas
 }
