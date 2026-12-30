@@ -1,0 +1,327 @@
+namespace bloodfile
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    Icons,
+    Details,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LocationBarMode {
+    Buttons,
+    Entry,
+}
+
+@derive(Eq)
+pub struct CustomAction {
+    pub name: str,
+    pub command: str,
+    pub description: str,
+    pub on_dirs: bool,
+    pub on_files: bool,
+}
+
+@derive(Eq)
+pub struct Bookmark {
+    pub label: str,
+    pub path: str,
+}
+
+pub struct ThunarConfig {
+    pub view_mode: ViewMode = .Icons,
+    pub icon_zoom_pct: u64 = 100,
+    pub details_zoom_pct: u64 = 38,
+    pub window_w: f32 = 700.0,
+    pub window_h: f32 = 540.0,
+    pub sidebar_w: f32 = 176.0,
+    pub location_bar: LocationBarMode = .Buttons,
+    pub single_click: bool = false,
+    pub show_statusbar: bool = true,
+    pub show_menubar: bool = true,
+    pub show_hidden: bool = false,
+    pub show_preview: bool = false,
+    pub dark_theme: bool = true,
+    pub custom_actions: Vec<CustomAction> = [],
+    pub bookmarks: Vec<Bookmark> = [],
+}
+
+pub fn default_config() -> ThunarConfig {
+    ThunarConfig {
+        view_mode: .Icons,
+        icon_zoom_pct: 100,
+        details_zoom_pct: 38,
+        window_w: 700.0,
+        window_h: 540.0,
+        sidebar_w: 176.0,
+        location_bar: .Buttons,
+        single_click: false,
+        show_statusbar: true,
+        show_menubar: true,
+        show_hidden: false,
+        show_preview: false,
+        dark_theme: true,
+        custom_actions: [
+            CustomAction {
+                name: "Open Terminal Here",
+                command: "kitty --directory %f",
+                description: "Open Kitty terminal in the selected directory",
+                on_dirs: true,
+                on_files: false,
+            },
+        ],
+        bookmarks: [],
+    }
+}
+
+priv fn extract_attr(line: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let start = line.find(needle) catch { NotFound => return .None }
+    let val_start = start + needle.len()
+    let end = line.find_from("\"", val_start) catch { NotFound => return .None }
+    .Some(line[val_start..end].clone())
+}
+
+priv fn extract_tag(block: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let start = block.find(open) catch { NotFound => return .None }
+    let val_start = start + open.len()
+    let end = block.find_from(close, val_start) catch { NotFound => return .None }
+    .Some(block[val_start..end].clone().trim())
+}
+
+priv fn parse_zoom_pct(val: str) -> u64 {
+    if val.contains("25_PERCENT") { return 25 }
+    if val.contains("38_PERCENT") { return 38 }
+    if val.contains("50_PERCENT") { return 50 }
+    if val.contains("75_PERCENT") { return 75 }
+    if val.contains("100_PERCENT") { return 100 }
+    if val.contains("150_PERCENT") { return 150 }
+    if val.contains("200_PERCENT") { return 200 }
+    if val.contains("250_PERCENT") { return 250 }
+    if val.contains("400_PERCENT") { return 400 }
+    100
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn parse_thunar_xml(xml: str, mut cfg: ThunarConfig) {
+    let lines = xml.lines()
+    for i in 0..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        let line_s = line.clone()
+        if !line_s.contains("<property ") { continue }
+        let .Some(name) = extract_attr(line_s, "name") else { continue }
+        let .Some(val) = extract_attr(line_s, "value") else { continue }
+        match name {
+            "last-view" => {
+                cfg.view_mode = if val == "ThunarDetailsView" { .Details } else { .Icons }
+            }
+            "last-icon-view-zoom-level" => {
+                cfg.icon_zoom_pct = parse_zoom_pct(val)
+            }
+            "last-details-view-zoom-level" => {
+                cfg.details_zoom_pct = parse_zoom_pct(val)
+            }
+            "last-window-width" => {
+                let raw = std.num.parse_u64(val) ?? 1076
+                // Convert GTK pixel width at ~1.5x KimSystem DPI into logical pt, clamped to fit nicely.
+                let logical = raw.to_f32() / 1.5
+                cfg.window_w = clamp_f32(logical, 520.0, 960.0)
+            }
+            "last-window-height" => {
+                let raw = std.num.parse_u64(val) ?? 720
+                let logical = raw.to_f32() / 1.3
+                cfg.window_h = clamp_f32(logical, 420.0, 820.0)
+            }
+            "last-separator-position" => {
+                let raw = std.num.parse_u64(val) ?? 260
+                let logical = raw.to_f32() / 1.48
+                cfg.sidebar_w = clamp_f32(logical, 136.0, 260.0)
+            }
+            "last-location-bar" => {
+                cfg.location_bar = if val == "ThunarLocationEntry" { .Entry } else { .Buttons }
+            }
+            "last-image-preview-visible" => {
+                cfg.show_preview = val == "true"
+            }
+            "misc-single-click" => {
+                cfg.single_click = val == "true"
+            }
+            "last-statusbar-visible" => {
+                cfg.show_statusbar = val == "true"
+            }
+            "last-menubar-visible" => {
+                cfg.show_menubar = val == "true"
+            }
+            "last-show-hidden" => {
+                cfg.show_hidden = val == "true"
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn parse_uca_xml(xml: str) -> Vec<CustomAction> {
+    let out: Vec<CustomAction> = []
+    let pos: u64 = 0
+    loop {
+        let start = xml.find_from("<action>", pos) catch { NotFound => break }
+        let end = xml.find_from("</action>", start) catch { NotFound => break }
+        let block = xml[start..end]
+        let name = extract_tag(block, "name") ?? ""
+        let cmd = extract_tag(block, "command") ?? ""
+        let desc = extract_tag(block, "description") ?? ""
+        let on_dirs = block.contains("<directories")
+        let on_files = block.contains("<other-files") || block.contains("<text-files") || block.contains("<image-files")
+        if !name.is_empty() && !cmd.is_empty() {
+            out.push(CustomAction {
+                name: name,
+                command: cmd,
+                description: desc,
+                on_dirs: on_dirs,
+                on_files: on_files,
+            })
+        }
+        pos = end + 9
+    }
+    out
+}
+
+pub fn parse_gtk_bookmarks(text: str) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let .Some(raw) = lines.get_view(i) else { continue }
+        let line = raw.clone().trim()
+        if !line.starts_with("file://") { continue }
+        let rest = line[7..line.len()].clone()
+        let sp = rest.find(" ") catch { NotFound => rest.len() }
+        let raw_path = rest[0..sp].clone().replace("%20", " ")
+        let label = if sp + 1 < rest.len() {
+            rest[sp + 1..rest.len()].clone().trim()
+        } else {
+            let parts = raw_path.split("/")
+            let last = if !parts.is_empty() {
+                parts.get_cloned(parts.len() - 1) ?? raw_path.clone()
+            } else {
+                raw_path.clone()
+            }
+            if last.is_empty() { "/" } else { last }
+        }
+        if !raw_path.is_empty() {
+            out.push(Bookmark { label: label, path: raw_path })
+        }
+    }
+    out
+}
+
+priv fn read_optional_file(path: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let exists = try { std.sys.Fs.exists(path)? }
+    if !(exists is .Ok(true)) {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+pub fn load_thunar_config(home: str) -> ThunarConfig
+    needs { std.sys.Fs }
+{
+    let cfg = default_config()
+
+    let thunar_xml_path = "$home/.config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml"
+    if read_optional_file(thunar_xml_path) is .Some(xml) {
+        parse_thunar_xml(xml, mut cfg)
+    }
+
+    let uca_path = "$home/.config/Thunar/uca.xml"
+    if read_optional_file(uca_path) is .Some(uca) {
+        let parsed = parse_uca_xml(uca)
+        if !parsed.is_empty() {
+            cfg.custom_actions = move parsed
+        }
+    }
+
+    let gtk_ini_path = "$home/.config/gtk-3.0/settings.ini"
+    if read_optional_file(gtk_ini_path) is .Some(ini) {
+        if ini.contains("gtk-application-prefer-dark-theme=0") {
+            cfg.dark_theme = false
+        } else if ini.contains("gtk-application-prefer-dark-theme=1") {
+            cfg.dark_theme = true
+        }
+    }
+
+    let bm_path = "$home/.config/gtk-3.0/bookmarks"
+    if read_optional_file(bm_path) is .Some(bm) {
+        cfg.bookmarks = parse_gtk_bookmarks(bm)
+    }
+
+    cfg
+}
+
+test "parses real Thunar xml, uca.xml, and bookmarks in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/root/.config/xfce4/xfconf/xfce-perchannel-xml")?
+        std.sys.Fs.make_dir_all("/root/.config/Thunar")?
+        std.sys.Fs.make_dir_all("/root/.config/gtk-3.0")?
+        std.sys.write_text(
+            "/root/.config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml",
+            """
+            <channel name="thunar" version="1.0">
+              <property name="last-view" type="string" value="ThunarIconView"/>
+              <property name="last-icon-view-zoom-level" type="string" value="THUNAR_ZOOM_LEVEL_100_PERCENT"/>
+              <property name="last-window-width" type="int" value="1076"/>
+              <property name="last-window-height" type="int" value="720"/>
+              <property name="last-separator-position" type="int" value="260"/>
+              <property name="last-location-bar" type="string" value="ThunarLocationButtons"/>
+              <property name="misc-single-click" type="bool" value="false"/>
+              <property name="last-statusbar-visible" type="bool" value="true"/>
+              <property name="last-menubar-visible" type="bool" value="true"/>
+              <property name="last-show-hidden" type="bool" value="false"/>
+            </channel>
+            """,
+        )?
+        std.sys.write_text(
+            "/root/.config/Thunar/uca.xml",
+            """
+            <actions>
+            <action>
+              <name>Open Terminal Here</name>
+              <command>kitty --directory %f</command>
+              <description>Open Kitty terminal</description>
+              <directories/>
+            </action>
+            </actions>
+            """,
+        )?
+        std.sys.write_text(
+            "/root/.config/gtk-3.0/bookmarks",
+            "file:///root/Projects/linux Linux Projects\n",
+        )?
+
+        let cfg = load_thunar_config("/root")
+        assert cfg.view_mode == .Icons
+        assert cfg.icon_zoom_pct == 100
+        assert cfg.location_bar == .Buttons
+        assert !cfg.single_click
+        assert cfg.show_statusbar
+        assert cfg.show_menubar
+        assert !cfg.show_hidden
+        assert cfg.custom_actions.len() == 1
+        let .Some(act) = cfg.custom_actions.get_view(0) else { assert false; return }
+        assert act.name == "Open Terminal Here"
+        assert act.command == "kitty --directory %f"
+        assert cfg.bookmarks.len() == 1
+        let .Some(bm) = cfg.bookmarks.get_view(0) else { assert false; return }
+        assert bm.path == "/root/Projects/linux"
+        assert bm.label == "Linux Projects"
+    }
+}

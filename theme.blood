@@ -1,0 +1,272 @@
+namespace bloodfile
+
+pub struct DesktopPalette {
+    pub dark: bool,
+    pub view_bg: ui.Color,
+    pub window_bg: ui.Color,
+    pub sidebar_bg: ui.Color,
+    pub header_bg: ui.Color,
+    pub surface_bg: ui.Color,
+    pub surface_hover: ui.Color,
+    pub surface_active: ui.Color,
+    pub fg: ui.Color,
+    pub muted_fg: ui.Color,
+    pub sel_bg: ui.Color,
+    pub sel_fg: ui.Color,
+    pub accent: ui.Color,
+    pub border: ui.Color,
+    pub border_subtle: ui.Color,
+    pub danger: ui.Color,
+    pub fg_rgb: u32,
+    pub muted_rgb: u32,
+    pub accent_rgb: u32,
+}
+
+pub struct ThemeMeta {
+    pub gtk_theme: str,
+    pub icon_theme: str,
+    pub theme_label: str,
+    pub palette: DesktopPalette,
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 97u8 + 10u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 65u8 + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { s }
+    if hex.len() != 6 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..6u64 {
+        let .Some(nib) = hex_nibble(hex.byte(i)) else { return .None }
+        acc = (acc << 4u32) | nib
+    }
+    .Some(acc)
+}
+
+priv fn hex_digit(n: u32) -> str {
+    match n & 15u32 {
+        0u32 => "0", 1u32 => "1", 2u32 => "2", 3u32 => "3",
+        4u32 => "4", 5u32 => "5", 6u32 => "6", 7u32 => "7",
+        8u32 => "8", 9u32 => "9", 10u32 => "a", 11u32 => "b",
+        12u32 => "c", 13u32 => "d", 14u32 => "e", _ => "f",
+    }
+}
+
+pub fn rgb_to_hex(rgb: u32) -> str {
+    let out = "#"
+    out.push(hex_digit((rgb >> 20u32) & 15u32))
+    out.push(hex_digit((rgb >> 16u32) & 15u32))
+    out.push(hex_digit((rgb >> 12u32) & 15u32))
+    out.push(hex_digit((rgb >> 8u32) & 15u32))
+    out.push(hex_digit((rgb >> 4u32) & 15u32))
+    out.push(hex_digit(rgb & 15u32))
+    out
+}
+
+priv fn col(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn default_dark_palette() -> DesktopPalette {
+    DesktopPalette {
+        dark: true,
+        view_bg: col(0x16181du32),
+        window_bg: col(0x1e2026u32),
+        sidebar_bg: col(0x191b20u32),
+        header_bg: col(0x22252cu32),
+        surface_bg: col(0x2a2e37u32),
+        surface_hover: col(0x343944u32),
+        surface_active: col(0x3e4452u32),
+        fg: col(0xeaeef5u32),
+        muted_fg: col(0x8e96a6u32),
+        sel_bg: col(0x2c68b8u32),
+        sel_fg: col(0xffffffu32),
+        accent: col(0x4c8ee8u32),
+        border: col(0x323640u32),
+        border_subtle: col(0x282b33u32),
+        danger: col(0xe04f4fu32),
+        fg_rgb: 0xeaeef5u32,
+        muted_rgb: 0x8e96a6u32,
+        accent_rgb: 0x4c8ee8u32,
+    }
+}
+
+pub fn default_light_palette() -> DesktopPalette {
+    DesktopPalette {
+        dark: false,
+        view_bg: col(0xffffffu32),
+        window_bg: col(0xf4f5f7u32),
+        sidebar_bg: col(0xebedf0u32),
+        header_bg: col(0xf0f1f4u32),
+        surface_bg: col(0xe4e6ebu32),
+        surface_hover: col(0xd9dce3u32),
+        surface_active: col(0xcdd1dau32),
+        fg: col(0x1f2328u32),
+        muted_fg: col(0x636c76u32),
+        sel_bg: col(0x2563ebu32),
+        sel_fg: col(0xffffffu32),
+        accent: col(0x1d4ed8u32),
+        border: col(0xd0d4dcu32),
+        border_subtle: col(0xe1e4e9u32),
+        danger: col(0xcf222eu32),
+        fg_rgb: 0x1f2328u32,
+        muted_rgb: 0x636c76u32,
+        accent_rgb: 0x1d4ed8u32,
+    }
+}
+
+priv fn parse_ini_val(ini: str, key: str) -> Option<str> {
+    let prefix = "$key="
+    let lines = ini.lines()
+    for i in 0..lines.len() {
+        let .Some(lv) = lines.get_view(i) else { continue }
+        let line = lv.clone().trim()
+        if line.starts_with(prefix) {
+            return .Some(line[prefix.len()..line.len()].clone().trim())
+        }
+    }
+    .None
+}
+
+pub fn parse_gtk_css_palette(css: str, dark: bool) -> DesktopPalette {
+    let p = if dark { default_dark_palette() } else { default_light_palette() }
+    let lines = css.lines()
+    for i in 0..lines.len() {
+        let .Some(lv) = lines.get_view(i) else { continue }
+        let line = lv.clone().trim()
+        if !line.starts_with("@define-color ") { continue }
+        let rest = line[14..line.len()].clone().trim()
+        let semi = rest.find(";") catch { NotFound => rest.len() }
+        let body = rest[0..semi].clone().trim()
+        let sp = body.find(" ") catch { NotFound => continue }
+        let name = body[0..sp].clone().trim()
+        let val = body[sp + 1..body.len()].clone().trim()
+        let .Some(rgb) = parse_hex_rgb(val) else { continue }
+        let c = col(rgb)
+        match name {
+            "ob_view_bg" => p.view_bg = c
+            "ob_window_bg" => p.window_bg = c
+            "ob_sidebar_bg" => p.sidebar_bg = c
+            "ob_header_bg" => p.header_bg = c
+            "ob_surface_bg" => p.surface_bg = c
+            "ob_surface_hover" => p.surface_hover = c
+            "ob_surface_active" => p.surface_active = c
+            "ob_fg" => {
+                p.fg = c
+                p.fg_rgb = rgb
+            }
+            "ob_muted_fg" => {
+                // Keep muted text legible against dark view backgrounds.
+                p.muted_fg = ui.Color.over_srgb(c, p.fg, 0.28)
+                p.muted_rgb = rgb
+            }
+            "ob_sel_bg" => p.sel_bg = c
+            "ob_sel_fg" => p.sel_fg = c
+            "ob_accent" => {
+                p.accent = c
+                p.accent_rgb = rgb
+            }
+            "ob_border" => p.border = c
+            "ob_border_subtle" => p.border_subtle = c
+            "ob_danger" => p.danger = c
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn extract_theme_comment(css: str) -> str {
+    let needle = "Openbox theme: "
+    let start = css.find(needle) catch { NotFound => return "System" }
+    let from = start + needle.len()
+    let end = css.find_from("*/", from) catch { NotFound => css.len() }
+    css[from..end].clone().trim()
+}
+
+pub fn load_desktop_theme(home: str) -> ThemeMeta
+    needs { std.sys.Fs }
+{
+    let gtk_theme = "KimSystem-GTK-B"
+    let icon_theme = "KimSystem-Dynamic-B"
+    let dark = true
+
+    if read_optional_file("$home/.config/gtk-3.0/settings.ini") is .Some(ini) {
+        if parse_ini_val(ini, "gtk-theme-name") is .Some(t) {
+            gtk_theme = move t
+        }
+        if parse_ini_val(ini, "gtk-icon-theme-name") is .Some(ic) {
+            icon_theme = move ic
+        }
+        if parse_ini_val(ini, "gtk-application-prefer-dark-theme") is .Some(d) {
+            dark = d != "0"
+        }
+    }
+
+    let css_opt = read_optional_file("$home/.local/share/themes/$gtk_theme/gtk-3.0/gtk.css")
+    let css = match move css_opt {
+        .Some(c) => move c
+        .None => read_optional_file("/usr/share/themes/$gtk_theme/gtk-3.0/gtk.css") ?? ""
+    }
+
+    let palette = if !css.is_empty() {
+        parse_gtk_css_palette(css, dark)
+    } else if dark {
+        default_dark_palette()
+    } else {
+        default_light_palette()
+    }
+    let label = if !css.is_empty() { extract_theme_comment(css) } else { gtk_theme.clone() }
+
+    ThemeMeta {
+        gtk_theme: gtk_theme,
+        icon_theme: icon_theme,
+        theme_label: label,
+        palette: palette,
+    }
+}
+
+test "parses KimSystem GTK3 Openbox palette in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/root/.config/gtk-3.0")?
+        std.sys.Fs.make_dir_all("/root/.local/share/themes/KimSystem-GTK-B/gtk-3.0")?
+        std.sys.write_text(
+            "/root/.config/gtk-3.0/settings.ini",
+            """
+            [Settings]
+            gtk-theme-name=KimSystem-GTK-B
+            gtk-icon-theme-name=KimSystem-Dynamic-B
+            gtk-application-prefer-dark-theme=1
+            """,
+        )?
+        std.sys.write_text(
+            "/root/.local/share/themes/KimSystem-GTK-B/gtk-3.0/gtk.css",
+            """
+            /* Auto-generated GTK3 color scheme from Openbox theme: NERV Magi (dark) */
+            @define-color ob_view_bg #0e0905;
+            @define-color ob_window_bg #1d1108;
+            @define-color ob_fg #ffebd2;
+            @define-color ob_sel_bg #bd5100;
+            @define-color ob_accent #ff9500;
+            """,
+        )?
+
+        let meta = load_desktop_theme("/root")
+        assert meta.gtk_theme == "KimSystem-GTK-B"
+        assert meta.icon_theme == "KimSystem-Dynamic-B"
+        assert meta.theme_label == "NERV Magi (dark)"
+        assert meta.palette.dark
+        assert meta.palette.fg_rgb == 0xffebd2u32
+        assert meta.palette.accent_rgb == 0xff9500u32
+        assert rgb_to_hex(meta.palette.accent_rgb) == "#ff9500"
+    }
+}

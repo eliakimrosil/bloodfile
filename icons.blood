@@ -1,0 +1,229 @@
+namespace bloodfile
+
+pub struct IconAtlas {
+    pub loaded: bool = false,
+    // File & folder MIME icons (96x96 HiDPI -> 48pt grid / 18pt list)
+    pub folder: ui.ImageId = ui.ImageId.none(),
+    pub folder_projects: ui.ImageId = ui.ImageId.none(),
+    pub folder_documents: ui.ImageId = ui.ImageId.none(),
+    pub folder_downloads: ui.ImageId = ui.ImageId.none(),
+    pub folder_pictures: ui.ImageId = ui.ImageId.none(),
+    pub file_generic: ui.ImageId = ui.ImageId.none(),
+    pub file_text: ui.ImageId = ui.ImageId.none(),
+    pub file_code: ui.ImageId = ui.ImageId.none(),
+    pub file_blood: ui.ImageId = ui.ImageId.none(),
+    pub file_exec: ui.ImageId = ui.ImageId.none(),
+    pub file_image: ui.ImageId = ui.ImageId.none(),
+    pub file_audio: ui.ImageId = ui.ImageId.none(),
+    pub file_video: ui.ImageId = ui.ImageId.none(),
+    pub file_archive: ui.ImageId = ui.ImageId.none(),
+    pub file_symlink: ui.ImageId = ui.ImageId.none(),
+
+    // Symbolic toolbar & sidebar icons (32x32 HiDPI -> 16pt)
+    pub nav_back: ui.ImageId = ui.ImageId.none(),
+    pub nav_fwd: ui.ImageId = ui.ImageId.none(),
+    pub nav_up: ui.ImageId = ui.ImageId.none(),
+    pub nav_home: ui.ImageId = ui.ImageId.none(),
+    pub nav_refresh: ui.ImageId = ui.ImageId.none(),
+    pub view_grid: ui.ImageId = ui.ImageId.none(),
+    pub view_list: ui.ImageId = ui.ImageId.none(),
+    pub act_search: ui.ImageId = ui.ImageId.none(),
+    pub act_new_folder: ui.ImageId = ui.ImageId.none(),
+    pub act_terminal: ui.ImageId = ui.ImageId.none(),
+    pub act_edit: ui.ImageId = ui.ImageId.none(),
+    pub place_home: ui.ImageId = ui.ImageId.none(),
+    pub place_folder: ui.ImageId = ui.ImageId.none(),
+    pub place_drive: ui.ImageId = ui.ImageId.none(),
+    pub place_sd: ui.ImageId = ui.ImageId.none(),
+    pub place_star: ui.ImageId = ui.ImageId.none(),
+}
+
+pub fn IconAtlas.empty() -> IconAtlas {
+    IconAtlas {}
+}
+
+priv fn render_svg_upload(mut win: ui.Window, svg_text: str, size_px: u64) -> ui.ImageId
+    needs { ui.WindowHost }
+{
+    let raw_bytes = std.bytes.of_str(svg_text)
+    let surf_res = try { svg.render(raw_bytes.view_of(), size_px, size_px)? }
+    match move surf_res {
+        .Ok(surf) => win.upload_image(surf.pixels.view_of(), surf.width, surf.height)
+        .Err(_) => ui.ImageId.none()
+    }
+}
+
+priv fn tint_symbolic_svg(raw: str, hex_color: str) -> str {
+    let s1 = raw.replace("#2e3436", hex_color)
+    let s2 = s1.replace("#2e3434", hex_color)
+    let s3 = s2.replace("#222222", hex_color)
+    let s4 = s3.replace("#241f31", hex_color)
+    let s5 = s4.replace("#474747", hex_color)
+    let s6 = s5.replace("#000000", hex_color)
+    let s7 = s6.replace("currentColor", hex_color)
+    if !s7.contains("fill=") {
+        s7.replace("<path ", "<path fill=\"$hex_color\" ")
+    } else {
+        s7
+    }
+}
+
+priv struct IconThemeCtx {
+    home: str,
+    icon_theme: str,
+}
+
+priv fn load_color_icon(
+    mut win: ui.Window,
+    ctx: IconThemeCtx,
+    rel_path: str,
+    fallback_svg: str,
+    size_px: u64,
+) -> ui.ImageId
+    needs { std.sys.Fs, ui.WindowHost }
+{
+    let p1 = "${ctx.home}/.local/share/icons/${ctx.icon_theme}/scalable/$rel_path"
+    let p2 = "/usr/share/icons/${ctx.icon_theme}/scalable/$rel_path"
+    let p3 = "/usr/share/icons/Adwaita/scalable/$rel_path"
+
+    let text = match read_optional_file(p1) {
+        .Some(t) => move t
+        .None => match read_optional_file(p2) {
+            .Some(t) => move t
+            .None => read_optional_file(p3) ?? fallback_svg.clone()
+        }
+    }
+    let id = render_svg_upload(mut win, text, size_px)
+    if id.is_none() {
+        render_svg_upload(mut win, fallback_svg, size_px)
+    } else {
+        id
+    }
+}
+
+priv fn load_symbolic_icon(
+    mut win: ui.Window,
+    adwaita_rel: str,
+    fallback_svg: str,
+    tint_hex: str,
+    size_px: u64,
+) -> ui.ImageId
+    needs { std.sys.Fs, ui.WindowHost }
+{
+    let path = "/usr/share/icons/Adwaita/symbolic/$adwaita_rel"
+    let raw = read_optional_file(path) ?? fallback_svg.clone()
+    let tinted = tint_symbolic_svg(raw, tint_hex)
+    let id = render_svg_upload(mut win, tinted, size_px)
+    if id.is_none() {
+        render_svg_upload(mut win, tint_symbolic_svg(fallback_svg, tint_hex), size_px)
+    } else {
+        id
+    }
+}
+
+priv fn fallback_folder_svg(accent_hex: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><path fill=\"$accent_hex\" opacity=\"0.78\" d=\"M6 14c0-3 2.5-5 5.5-5h14l5 6h22c3 0 5.5 2.5 5.5 5.5V50c0 3-2.5 5-5.5 5h-41C8.5 55 6 53 6 50V14z\"/><path fill=\"$accent_hex\" d=\"M6 22h52v28c0 3-2.5 5-5.5 5h-41C8.5 55 6 53 6 50V22z\"/></svg>"
+}
+
+priv fn fallback_file_svg(body_hex: str, stripe_hex: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><path fill=\"$body_hex\" d=\"M14 8h24l12 12v36c0 2.2-1.8 4-4 4H14c-2.2 0-4-1.8-4-4V12c0-2.2 1.8-4 4-4z\"/><path fill=\"$stripe_hex\" opacity=\"0.45\" d=\"M38 8v12h12L38 8z\"/><rect x=\"18\" y=\"28\" width=\"24\" height=\"3\" rx=\"1.5\" fill=\"$stripe_hex\"/><rect x=\"18\" y=\"36\" width=\"28\" height=\"3\" rx=\"1.5\" fill=\"$stripe_hex\" opacity=\"0.7\"/><rect x=\"18\" y=\"44\" width=\"18\" height=\"3\" rx=\"1.5\" fill=\"$stripe_hex\" opacity=\"0.7\"/></svg>"
+}
+
+priv fn blood_source_svg(dark: bool) -> str {
+    let page = if dark { "#261816" } else { "#fff5f5" }
+    let fold = if dark { "#4d2320" } else { "#fecaca" }
+    let border = if dark { "#7f2d28" } else { "#f87171" }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><path fill=\"$page\" stroke=\"$border\" stroke-width=\"2\" d=\"M14 7h24l12 12v37c0 2.2-1.8 4-4 4H14c-2.2 0-4-1.8-4-4V11c0-2.2 1.8-4 4-4z\"/><path fill=\"$fold\" d=\"M38 7v12h12L38 7z\"/><path fill=\"#e53935\" d=\"M32 24c0 0-9 10.5-9 16.5a9 9 0 0 0 18 0C41 34.5 32 24 32 24z\"/></svg>"
+}
+
+priv fn terminal_symbolic_svg() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"#2e3436\" d=\"M2 2C0.9 2 0 2.9 0 4v8c0 1.1 0.9 2 2 2h12c1.1 0 2-0.9 2-2V4c0-1.1-0.9-2-2-2H2zm0 2h12v8H2V4zm1.5 1.5l3 2.5-3 2.5 1 1.2L8.7 8 4.5 4.3l-1 1.2zM8 10h4v1.5H8V10z\"/></svg>"
+}
+
+priv fn generic_arrow_svg(d: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"#2e3436\" d=\"$d\"/></svg>"
+}
+
+pub fn load_icon_atlas(
+    mut win: ui.Window,
+    home: str,
+    icon_theme: str,
+    pal: DesktopPalette,
+) -> IconAtlas
+    needs { std.sys.Fs, ui.WindowHost }
+{
+    let fg_hex = rgb_to_hex(pal.fg_rgb)
+    let acc_hex = rgb_to_hex(pal.accent_rgb)
+    let fb_folder = fallback_folder_svg(acc_hex)
+    let fb_file = fallback_file_svg(if pal.dark { "#2a2420" } else { "#f1f3f5" }, fg_hex)
+
+    let ctx = IconThemeCtx { home: home.clone(), icon_theme: icon_theme.clone() }
+    let atlas = IconAtlas {
+        loaded: true,
+        folder: load_color_icon(mut win, ctx, "places/folder.svg", fb_folder, 96u64),
+        folder_projects: load_color_icon(mut win, ctx, "places/folder-projects.svg", fb_folder, 96u64),
+        folder_documents: load_color_icon(mut win, ctx, "places/folder-documents.svg", fb_folder, 96u64),
+        folder_downloads: load_color_icon(mut win, ctx, "places/folder-download.svg", fb_folder, 96u64),
+        folder_pictures: load_color_icon(mut win, ctx, "places/folder-pictures.svg", fb_folder, 96u64),
+        file_generic: load_color_icon(mut win, ctx, "mimetypes/application-x-generic.svg", fb_file, 96u64),
+        file_text: load_color_icon(mut win, ctx, "mimetypes/text-x-generic.svg", fb_file, 96u64),
+        file_code: load_color_icon(mut win, ctx, "mimetypes/text-x-script.svg", fb_file, 96u64),
+        file_blood: render_svg_upload(mut win, blood_source_svg(pal.dark), 96u64),
+        file_exec: load_color_icon(mut win, ctx, "mimetypes/application-x-executable.svg", fb_file, 96u64),
+        file_image: load_color_icon(mut win, ctx, "mimetypes/image-x-generic.svg", fb_file, 96u64),
+        file_audio: load_color_icon(mut win, ctx, "mimetypes/audio-x-generic.svg", fb_file, 96u64),
+        file_video: load_color_icon(mut win, ctx, "mimetypes/video-x-generic.svg", fb_file, 96u64),
+        file_archive: load_color_icon(mut win, ctx, "mimetypes/package-x-generic.svg", fb_file, 96u64),
+        file_symlink: load_color_icon(mut win, ctx, "mimetypes/inode-symlink.svg", fb_file, 96u64),
+
+        nav_back: load_symbolic_icon(mut win, "actions/go-previous-symbolic.svg", generic_arrow_svg("M10 3L5 8l5 5"), fg_hex, 32u64),
+        nav_fwd: load_symbolic_icon(mut win, "actions/go-next-symbolic.svg", generic_arrow_svg("M6 3l5 5-5 5"), fg_hex, 32u64),
+        nav_up: load_symbolic_icon(mut win, "actions/go-up-symbolic.svg", generic_arrow_svg("M3 10l5-5 5 5"), fg_hex, 32u64),
+        nav_home: load_symbolic_icon(mut win, "actions/go-home-symbolic.svg", generic_arrow_svg("M8 2L2 8h2v6h8V8h2L8 2z"), fg_hex, 32u64),
+        nav_refresh: load_symbolic_icon(mut win, "actions/view-refresh-symbolic.svg", generic_arrow_svg("M8 2a6 6 0 1 0 6 6h-2a4 4 0 1 1-4-4V2z"), fg_hex, 32u64),
+        view_grid: load_symbolic_icon(mut win, "actions/view-grid-symbolic.svg", generic_arrow_svg("M2 2h5v5H2V2zm7 0h5v5H9V2zM2 9h5v5H2V9zm7 0h5v5H9V9z"), fg_hex, 32u64),
+        view_list: load_symbolic_icon(mut win, "actions/view-list-symbolic.svg", generic_arrow_svg("M2 3h12v2H2V3zm0 4h12v2H2V7zm0 4h12v2H2v-2z"), fg_hex, 32u64),
+        act_search: load_symbolic_icon(mut win, "actions/system-search-symbolic.svg", generic_arrow_svg("M7 2a5 5 0 1 0 3.2 8.8l3.5 3.5 1.4-1.4-3.5-3.5A5 5 0 0 0 7 2z"), fg_hex, 32u64),
+        act_new_folder: load_symbolic_icon(mut win, "actions/folder-new-symbolic.svg", fb_folder, fg_hex, 32u64),
+        act_terminal: render_svg_upload(mut win, tint_symbolic_svg(terminal_symbolic_svg(), fg_hex), 32u64),
+        act_edit: load_symbolic_icon(mut win, "actions/document-edit-symbolic.svg", generic_arrow_svg("M2 12l8-8 2 2-8 8H2v-2z"), fg_hex, 32u64),
+        place_home: load_symbolic_icon(mut win, "places/user-home-symbolic.svg", generic_arrow_svg("M8 2L2 8h2v6h8V8h2L8 2z"), fg_hex, 32u64),
+        place_folder: load_symbolic_icon(mut win, "places/folder-symbolic.svg", fb_folder, fg_hex, 32u64),
+        place_drive: load_symbolic_icon(mut win, "devices/drive-harddisk-symbolic.svg", generic_arrow_svg("M2 4h12v8H2V4z"), fg_hex, 32u64),
+        place_sd: load_symbolic_icon(mut win, "devices/drive-removable-media-symbolic.svg", generic_arrow_svg("M4 2h8v12H4V2z"), fg_hex, 32u64),
+        place_star: load_symbolic_icon(mut win, "places/user-bookmarks-symbolic.svg", generic_arrow_svg("M8 2l2 4 4 .6-3 3 .7 4.4L8 12l-3.7 2 .7-4.4-3-3L6 6l2-4z"), fg_hex, 32u64),
+    }
+    atlas
+}
+
+pub fn pick_item_icon(atlas: IconAtlas, item: FileItem) -> ui.ImageId {
+    if item.is_dir {
+        let lower = std.text.ascii_lower_str(item.name)
+        if lower == "projects" || lower == "src" || lower == "code" {
+            return atlas.folder_projects
+        }
+        if lower == "documents" || lower == "docs" {
+            return atlas.folder_documents
+        }
+        if lower == "downloads" {
+            return atlas.folder_downloads
+        }
+        if lower == "pictures" || lower == "images" || lower == "dcim" {
+            return atlas.folder_pictures
+        }
+        return atlas.folder
+    }
+    if item.is_symlink {
+        return atlas.file_symlink
+    }
+    match item.ext {
+        "blood" => atlas.file_blood
+        "c" | "h" | "cpp" | "rs" | "py" | "js" | "ts" | "sh" | "json" | "toml" | "yaml" | "yml" | "xml" => atlas.file_code
+        "md" | "txt" | "log" | "ini" | "conf" | "cfg" => atlas.file_text
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" => atlas.file_image
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => atlas.file_audio
+        "mp4" | "mkv" | "webm" | "mov" => atlas.file_video
+        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => atlas.file_archive
+        _ => if item.is_exec { atlas.file_exec } else { atlas.file_generic }
+    }
+}

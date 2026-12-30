@@ -1,0 +1,1906 @@
+namespace bloodfile
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+@derive(Copy, Eq, Show)
+priv enum OpenMenu {
+    None,
+    File,
+    Edit,
+    View,
+    Go,
+    Help,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ContextTarget {
+    None,
+    Item(u64),
+    Canvas,
+}
+
+@derive(Eq)
+priv enum DialogKind {
+    None,
+    NewFolder { name: str },
+    NewFile { name: str },
+    Rename { target_path: str, old_name: str, name: str },
+    ConfirmDelete { target_path: str, name: str, is_dir: bool },
+    Properties { item: FileItem },
+    About,
+}
+
+@derive(Eq)
+priv enum HostAction {
+    Reload,
+    ReloadTheme,
+    OpenExternal { path: str },
+    RunCustomAction { cmd: str, target: str },
+    CreateFolder { name: str },
+    CreateFile { name: str },
+    RenameItem { old_path: str, new_name: str },
+    DeleteItem { path: str, is_dir: bool },
+    Paste { clip: ClipboardItem },
+    SaveBookmark { label: str, path: str },
+}
+
+@derive(Eq)
+pub enum Msg {
+    Navigate(str),
+    GoBack,
+    GoForward,
+    GoUp,
+    GoHome,
+    Refresh,
+    Select(u64),
+    ClearSelection,
+    Activate(u64),
+    ActivateSelected,
+    OpenItemContext { idx: u64, x: f32, y: f32 },
+    OpenCanvasContext { x: f32, y: f32 },
+    ToggleMenu(OpenMenu),
+    CloseOverlays,
+    ToggleLocationMode,
+    LocationInput(str),
+    LocationSubmit,
+    ToggleSearch,
+    FilterInput(str),
+    ClearFilter,
+    SetView(ViewMode),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleHidden,
+    ToggleSingleClick,
+    ToggleStatusbar,
+    ToggleMenubar,
+    ToggleThemeOverride,
+    ReloadSystemTheme,
+    SortSelect(SortBy),
+    CopySelected,
+    CutSelected,
+    PasteHere,
+    OpenNewFolderDialog,
+    OpenNewFileDialog,
+    OpenRenameDialog,
+    OpenDeleteDialog,
+    OpenPropertiesDialog,
+    OpenAboutDialog,
+    DialogInput(str),
+    DialogConfirm,
+    DialogCancel,
+    RunCustomAction(u64),
+    OpenTerminalHere,
+    AddCurrentBookmark,
+    MoveSelection(i64),
+    Quit,
+}
+
+pub struct AppState {
+    pub home: str,
+    pub cwd: str,
+    pub cfg: ThunarConfig,
+    pub theme_meta: ThemeMeta,
+    pub use_light_override: bool = false,
+    pub icons: IconAtlas = IconAtlas.empty(),
+    pub items: Vec<FileItem> = [],
+    pub selected: Option<u64> = .None,
+    pub open_menu: OpenMenu = .None,
+    pub ctx_target: ContextTarget = .None,
+    pub ctx_x: f32 = 120.0,
+    pub ctx_y: f32 = 120.0,
+    pub history_back: Vec<str> = [],
+    pub history_fwd: Vec<str> = [],
+    pub location_draft: str = "",
+    pub search_open: bool = false,
+    pub filter_query: str = "",
+    pub sort_by: SortBy = .Name,
+    pub sort_asc: bool = true,
+    pub clipboard: Option<ClipboardItem> = .None,
+    pub dialog: DialogKind = .None,
+    pub status: str = "",
+    pub pending: Vec<HostAction> = [],
+}
+
+priv fn active_pal(s: AppState) -> DesktopPalette {
+    if s.use_light_override {
+        default_light_palette()
+    } else {
+        s.theme_meta.palette.clone()
+    }
+}
+
+priv fn ui_theme_mode(pal: DesktopPalette) -> ui.tokens.Theme {
+    if pal.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn selected_item(s: AppState) -> Option<FileItem> {
+    let .Some(ix) = s.selected else { return .None }
+    s.items.get_cloned(ix)
+}
+
+priv fn trim_label(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars || max_chars <= 3 {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_chars - 1)
+    let head = s[0..cut]
+    "$head…"
+}
+
+priv fn count_folders(items: Vec<FileItem>) -> u64 {
+    let n: u64 = 0
+    for i in 0..items.len() {
+        let .Some(it) = items.get_view(i) else { continue }
+        if it.is_dir { n += 1 }
+    }
+    n
+}
+
+priv fn clamp_pos(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
+    let parts = s.cwd.split("/")
+    let tail = if !parts.is_empty() {
+        parts.get_cloned(parts.len() - 1) ?? s.cwd.clone()
+    } else {
+        s.cwd.clone()
+    }
+    let folder_name = if s.cwd == s.home {
+        "Home"
+    } else if tail.is_empty() {
+        "/"
+    } else {
+        tail
+    }
+    let title = "$folder_name — BloodFile"
+    let pal = active_pal(s)
+    sh.window_with(
+        .Main,
+        title,
+        ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(s.cfg.window_w, s.cfg.window_h)
+                min: .Some(ui.Size.new(500.0, 360.0))
+            }
+            theme: ui_theme_mode(pal)
+        },
+    )
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+}
+
+pub fn draw(_win: Win, s: AppState, mut v: ui.View<Msg>) {
+    draw_view(s, mut v)
+}
+
+// ---------------------------------------------------------------------------
+// Reusable flat desktop widgets (zero card-soup, hairline desktop aesthetic)
+// ---------------------------------------------------------------------------
+
+priv struct IconBtnSpec {
+    key: str,
+    img: ui.ImageId,
+    fallback: str,
+    active: bool,
+    disabled: bool,
+}
+
+priv fn draw_icon_btn(mut v: ui.View<Msg>, spec: IconBtnSpec, pal: DesktopPalette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: if spec.active { .Some(pal.surface_bg) } else { .Some(ui.Color.clear()) }
+        hover_bg: if spec.disabled { .None } else { .Some(pal.surface_hover.with_alpha(0.55)) }
+        pressed_bg: if spec.disabled { .None } else { .Some(pal.surface_active.with_alpha(0.75)) }
+        border: if spec.active { .Some(pal.border) } else { .None }
+        border_w: if spec.active { 1.0 } else { 0.0 }
+        radius: 5.0
+        opacity: if spec.disabled { 0.32 } else { 1.0 }
+    })
+    v.row(spec.key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+        if !spec.disabled {
+            v.on_click(move msg)
+        }
+        if !spec.img.is_none() {
+            v.image("ic", ui.Size.new(15.0, 15.0), spec.img)
+        } else {
+            let txt_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                color: .Some(pal.fg)
+            })
+            v.text("fb", spec.fallback, txt_st)
+        }
+    }
+}
+
+priv struct MenuItemSpec {
+    key: str,
+    label: str,
+    shortcut: str,
+    disabled: bool,
+    destructive: bool,
+}
+
+priv fn draw_menu_row(mut v: ui.View<Msg>, spec: MenuItemSpec, pal: DesktopPalette, move msg: Msg) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if spec.disabled {
+            .None
+        } else if spec.destructive {
+            .Some(pal.danger.with_alpha(0.22))
+        } else {
+            .Some(pal.sel_bg)
+        }
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        opacity: if spec.disabled { 0.38 } else { 1.0 }
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(if spec.destructive { pal.danger } else { pal.fg })
+    })
+    let sc_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(pal.muted_fg)
+    })
+    v.row(spec.key, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+        if !spec.disabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", spec.label, lbl_st)
+        if !spec.shortcut.is_empty() {
+            v.text("sc", spec.shortcut, sc_st)
+        }
+    }
+}
+
+priv fn draw_menu_sep(mut v: ui.View<Msg>, key: str, pal: DesktopPalette) {
+    let sep_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
+    v.row(key, ui.Box { pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+        v.rect("line", ui.Box { style: sep_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+priv struct DlgBtnSpec {
+    key: str,
+    label: str,
+    primary: bool,
+    danger: bool,
+}
+
+priv fn draw_dlg_btn(mut v: ui.View<Msg>, spec: DlgBtnSpec, pal: DesktopPalette, move msg: Msg) {
+    let bg = if spec.danger {
+        pal.danger
+    } else if spec.primary {
+        pal.sel_bg
+    } else {
+        pal.surface_bg
+    }
+    let fg = if spec.danger || spec.primary { pal.sel_fg } else { pal.fg }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, pal.fg, 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, pal.fg, 0.20))
+        border: if spec.primary || spec.danger { .None } else { .Some(pal.border) }
+        border_w: if spec.primary || spec.danger { 0.0 } else { 1.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(14.0, 6.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, if spec.primary || spec.danger { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(fg)
+    })
+    v.row(spec.key, ui.Box { w: .Hug, style: st, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", spec.label, txt_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menubar (native desktop chrome, flush edge-to-edge)
+// ---------------------------------------------------------------------------
+
+priv fn draw_menubar_item(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: DesktopPalette, menu: OpenMenu) {
+    let st = v.style(ui.Style {
+        bg: if active { .Some(pal.sel_bg) } else { .Some(ui.Color.clear()) }
+        hover_bg: if active { .Some(pal.sel_bg) } else { .Some(pal.surface_hover.with_alpha(0.55)) }
+        radius: 4.0
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(if active { pal.sel_fg } else { pal.fg })
+    })
+    v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v =>
+        v.on_click(Msg.ToggleMenu(menu))
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn draw_menubar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.header_bg)
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
+    v.col("menubar_box", ui.Box { gap: 0.0 }) { mut v =>
+        v.row("menubar", ui.Box { style: bar_st, h: .Fixed { pt: 27.0 }, align: .Center, gap: 1.0 }) { mut v =>
+            draw_menubar_item(mut v, "mb_file", "File", s.open_menu == .File, pal, .File)
+            draw_menubar_item(mut v, "mb_edit", "Edit", s.open_menu == .Edit, pal, .Edit)
+            draw_menubar_item(mut v, "mb_view", "View", s.open_menu == .View, pal, .View)
+            draw_menubar_item(mut v, "mb_go", "Go", s.open_menu == .Go, pal, .Go)
+            draw_menubar_item(mut v, "mb_help", "Help", s.open_menu == .Help, pal, .Help)
+        }
+        v.rect("mb_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-row Navigation & Location Toolbar (ThunarLocationButtons default)
+// ---------------------------------------------------------------------------
+
+priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let tb_st = v.style(ui.Style {
+        bg: .Some(pal.window_bg)
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let vsep_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
+
+    v.col("toolbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
+        v.row("toolbar", ui.Box { style: tb_st, h: .Fixed { pt: 38.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            // History & hierarchy nav
+            v.row("nav_grp", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                draw_icon_btn(mut v, IconBtnSpec { key: "nav_b", img: s.icons.nav_back, fallback: "←", active: false, disabled: s.history_back.is_empty() }, pal, .GoBack)
+                draw_icon_btn(mut v, IconBtnSpec { key: "nav_f", img: s.icons.nav_fwd, fallback: "→", active: false, disabled: s.history_fwd.is_empty() }, pal, .GoForward)
+                draw_icon_btn(mut v, IconBtnSpec { key: "nav_u", img: s.icons.nav_up, fallback: "↑", active: false, disabled: s.cwd == "/" }, pal, .GoUp)
+                draw_icon_btn(mut v, IconBtnSpec { key: "nav_h", img: s.icons.nav_home, fallback: "~", active: false, disabled: false }, pal, .GoHome)
+            }
+
+            // Location bar (ThunarLocationButtons or editable Entry)
+            let loc_box_st = v.style(ui.Style {
+                bg: .Some(pal.view_bg)
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: 5.0
+                pad: ui.Insets.xy(4.0, 2.0)
+            })
+            v.row("loc_bar", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: loc_box_st, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                match s.cfg.location_bar {
+                    .Buttons => {
+                        let crumbs = breadcrumbs(s.cwd)
+                        let sep_st = v.style(ui.Style {
+                            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                            color: .Some(pal.muted_fg)
+                        })
+                        v.row("crumbs", ui.Box { w: .Fill, align: .Center, gap: 1.0 }) { mut v =>
+                            let start: u64 = if crumbs.len() > 5 { crumbs.len() - 5 } else { 0 }
+                            if start > 0 {
+                                v.text("el", "…", sep_st)
+                            }
+                            for i in start..crumbs.len() {
+                                let .Some(c) = crumbs.get_view(i) else { continue }
+                                if i > start {
+                                    v.text("sp_$i", "›", sep_st)
+                                }
+                                let is_last = i + 1 == crumbs.len()
+                                let clbl = trim_label(c.label.clone(), 16)
+                                let cpath = c.path.clone()
+                                let cr_st = v.style(ui.Style {
+                                    bg: if is_last { .Some(pal.surface_bg) } else { .Some(ui.Color.clear()) }
+                                    hover_bg: .Some(pal.surface_hover.with_alpha(0.55))
+                                    radius: 4.0
+                                    pad: ui.Insets.xy(7.0, 3.0)
+                                })
+                                let cr_txt = v.style(ui.Style {
+                                    font: ui.Font.sized(12.0, if is_last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                                    color: .Some(if is_last { pal.fg } else { pal.muted_fg })
+                                })
+                                v.row("cr_$i", ui.Box { w: .Hug, style: cr_st, align: .Center }) { mut v =>
+                                    v.on_click(Msg.Navigate(cpath))
+                                    v.text("t", clbl, cr_txt)
+                                }
+                            }
+                        }
+                    }
+                    .Entry => {
+                        let entry_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            color: .Some(pal.fg)
+                            pad: ui.Insets.xy(6.0, 3.0)
+                            font: ui.Font.sized(12.5, ui.FACE_MONO)
+                        })
+                        v.field(
+                            "loc_input",
+                            "/path/to/directory",
+                            s.location_draft,
+                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: entry_st },
+                            |move txt| Msg.LocationInput(move txt),
+                        )
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .LocationSubmit)
+                        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .ToggleLocationMode)
+                    }
+                }
+                draw_icon_btn(
+                    mut v,
+                    IconBtnSpec { key: "loc_edit", img: s.icons.act_edit, fallback: "/", active: s.cfg.location_bar == .Entry, disabled: false },
+                    pal,
+                    .ToggleLocationMode,
+                )
+            }
+
+            // Right utility icons (Search, View switcher, New Folder, Kitty Terminal)
+            v.row("right_grp", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                draw_icon_btn(mut v, IconBtnSpec { key: "tb_search", img: s.icons.act_search, fallback: "?", active: s.search_open || !s.filter_query.is_empty(), disabled: false }, pal, .ToggleSearch)
+                v.rect("vs1", ui.Box { style: vsep_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } })
+                draw_icon_btn(mut v, IconBtnSpec { key: "tb_grid", img: s.icons.view_grid, fallback: "#", active: s.cfg.view_mode == .Icons, disabled: false }, pal, .SetView(.Icons))
+                draw_icon_btn(mut v, IconBtnSpec { key: "tb_list", img: s.icons.view_list, fallback: "=", active: s.cfg.view_mode == .Details, disabled: false }, pal, .SetView(.Details))
+                v.rect("vs2", ui.Box { style: vsep_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } })
+                draw_icon_btn(mut v, IconBtnSpec { key: "tb_mkdir", img: s.icons.act_new_folder, fallback: "+", active: false, disabled: false }, pal, .OpenNewFolderDialog)
+                draw_icon_btn(mut v, IconBtnSpec { key: "tb_term", img: s.icons.act_terminal, fallback: ">_", active: false, disabled: false }, pal, .OpenTerminalHere)
+            }
+        }
+
+        // Collapsible filter bar (only shown when user invokes Ctrl+F or Search icon)
+        if s.search_open || !s.filter_query.is_empty() {
+            let fbar_st = v.style(ui.Style {
+                bg: .Some(pal.header_bg)
+                pad: ui.Insets.xy(10.0, 5.0)
+            })
+            let finput_st = v.style(ui.Style {
+                bg: .Some(pal.view_bg)
+                color: .Some(pal.fg)
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: 4.0
+                pad: ui.Insets.xy(8.0, 4.0)
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+            })
+            let lbl_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                color: .Some(pal.muted_fg)
+            })
+            v.rect("f_top", ui.Box { style: vsep_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+            v.row("filter_bar", ui.Box { style: fbar_st, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("flbl", "Filter:", lbl_st)
+                v.field(
+                    "filter_field",
+                    "Type filename to filter...",
+                    s.filter_query,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: finput_st },
+                    |move txt| Msg.FilterInput(move txt),
+                )
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .ClearFilter)
+                let clr_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(pal.surface_hover.with_alpha(0.5))
+                    radius: 4.0
+                    pad: ui.Insets.xy(8.0, 3.0)
+                })
+                v.row("clr_btn", ui.Box { w: .Hug, style: clr_st, align: .Center }) { mut v =>
+                    v.on_click(.ClearFilter)
+                    v.text("ct", "Close", lbl_st)
+                }
+            }
+        }
+
+        v.rect("tb_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flush Left Places Sidebar (Thunar Places Pane)
+// ---------------------------------------------------------------------------
+
+priv struct PlaceRow {
+    key: str,
+    img: ui.ImageId,
+    label: str,
+    target: str,
+}
+
+priv fn draw_place_row(mut v: ui.View<Msg>, row: PlaceRow, cwd: str, pal: DesktopPalette) {
+    let active = cwd == row.target
+    let row_st = v.style(ui.Style {
+        bg: if active { .Some(pal.surface_bg) } else { .Some(ui.Color.clear()) }
+        hover_bg: if active { .Some(pal.surface_bg) } else { .Some(pal.surface_hover.with_alpha(0.45)) }
+        pressed_bg: .Some(pal.surface_active.with_alpha(0.65))
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }
+    })
+    let bar_st = v.style(ui.Style {
+        bg: if active { .Some(pal.accent) } else { .Some(ui.Color.clear()) }
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active { pal.fg } else { pal.fg.with_alpha(0.82) })
+    })
+    v.row(row.key, ui.Box { style: row_st, h: .Fixed { pt: 29.0 }, align: .Center, gap: 9.0 }) { mut v =>
+        v.on_click(Msg.Navigate(row.target.clone()))
+        v.rect("ind", ui.Box { style: bar_st, w: .Fixed { pt: 3.0 }, h: .Fill })
+        if !row.img.is_none() {
+            v.image("ic", ui.Size.new(15.0, 15.0), row.img)
+        }
+        v.text("lbl", row.label, lbl_st)
+    }
+}
+
+priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(pal.sidebar_bg)
+        pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 6.0 }
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+        color: .Some(pal.muted_fg)
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 3.0 }
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
+    let bm_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(pal.surface_hover.with_alpha(0.45))
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let bm_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(pal.muted_fg)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: s.cfg.sidebar_w }, h: .Fill, style: side_st, gap: 0.0 }) { mut v =>
+        v.scroll("side_scroll", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            v.text("hdr_pl", "PLACES", hdr_st)
+            draw_place_row(mut v, PlaceRow { key: "pl_home", img: s.icons.place_home, label: "Home", target: s.home.clone() }, s.cwd, pal)
+            draw_place_row(mut v, PlaceRow { key: "pl_proj", img: s.icons.place_folder, label: "Projects", target: "${s.home}/Projects/linux" }, s.cwd, pal)
+            draw_place_row(mut v, PlaceRow { key: "pl_auto", img: s.icons.place_folder, label: "Automation", target: "${s.home}/Automation" }, s.cwd, pal)
+
+            v.text("hdr_dev", "DEVICES", hdr_st)
+            draw_place_row(mut v, PlaceRow { key: "dev_root", img: s.icons.place_drive, label: "File System", target: "/" }, s.cwd, pal)
+            draw_place_row(mut v, PlaceRow { key: "dev_sd", img: s.icons.place_sd, label: "SD Card", target: "/sdcard" }, s.cwd, pal)
+            draw_place_row(mut v, PlaceRow { key: "dev_tmp", img: s.icons.place_folder, label: "Temp", target: "/tmp" }, s.cwd, pal)
+
+            if !s.cfg.bookmarks.is_empty() {
+                v.text("hdr_bm", "BOOKMARKS", hdr_st)
+                for i in 0..s.cfg.bookmarks.len() {
+                    let .Some(bm) = s.cfg.bookmarks.get_view(i) else { continue }
+                    let lbl = trim_label(bm.label.clone(), 16)
+                    let target = bm.path.clone()
+                    draw_place_row(mut v, PlaceRow { key: "bm_$i", img: s.icons.place_star, label: lbl, target: target }, s.cwd, pal)
+                }
+            }
+        }
+
+        v.rect("bm_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.row("add_bm_row", ui.Box { style: bm_btn_st, align: .Center, gap: 7.0 }) { mut v =>
+            v.on_click(.AddCurrentBookmark)
+            if !s.icons.place_star.is_none() {
+                v.image("st", ui.Size.new(13.0, 13.0), s.icons.place_star)
+            }
+            v.text("lbl", "Bookmark Folder", bm_txt_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main File Area: Borderless Icon Grid (ThunarIconView) & Flush Details View
+// ---------------------------------------------------------------------------
+
+priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let vp_w = v.vp().w
+    let usable_w = vp_w - s.cfg.sidebar_w - 28.0
+    let tile_w: f32 = if s.cfg.icon_zoom_pct >= 150 {
+        138.0
+    } else if s.cfg.icon_zoom_pct <= 75 {
+        98.0
+    } else {
+        118.0
+    }
+    let raw_cols = (usable_w / tile_w).to_u64()
+    let cols_count: u64 = if raw_cols < 3u64 { 3u64 } else if raw_cols > 7u64 { 7u64 } else { raw_cols }
+    let icon_pt: f32 = if s.cfg.icon_zoom_pct >= 150 {
+        60.0
+    } else if s.cfg.icon_zoom_pct <= 75 {
+        36.0
+    } else {
+        48.0
+    }
+    let label_pt: f32 = if s.cfg.icon_zoom_pct >= 150 { 12.5 } else if s.cfg.icon_zoom_pct <= 75 { 11.0 } else { 11.5 }
+    let max_lbl: u64 = if s.cfg.icon_zoom_pct >= 150 { 18 } else if s.cfg.icon_zoom_pct <= 75 { 13 } else { 16 }
+
+    let total = s.items.len()
+    let rows = (total + cols_count - 1) / cols_count
+    let single_click = s.cfg.single_click
+
+    let canvas_st = v.style(ui.Style {
+        bg: .Some(pal.view_bg)
+        pad: ui.Insets.xy(12.0, 12.0)
+    })
+
+    v.col("icon_canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
+        v.scroll("icon_scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            for r in 0..rows {
+                v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                    for c in 0..cols_count {
+                        let ix = r * cols_count + c
+                        if ix >= total {
+                            v.spacer("pad_$c", .Fill, .Fixed { pt: 10.0 })
+                            continue
+                        }
+                        let .Some(it_v) = s.items.get_view(ix) else { continue }
+                        let it = it_v.clone()
+                        let is_sel = s.selected == .Some(ix)
+                        let img = pick_item_icon(s.icons, it)
+
+                        let tile_st = v.style(ui.Style {
+                            bg: if is_sel { .Some(pal.sel_bg.with_alpha(0.28)) } else { .Some(ui.Color.clear()) }
+                            hover_bg: if is_sel { .Some(pal.sel_bg.with_alpha(0.35)) } else { .Some(pal.surface_hover.with_alpha(0.38)) }
+                            pressed_bg: .Some(pal.surface_active.with_alpha(0.50))
+                            radius: 6.0
+                            pad: ui.Insets.xy(6.0, 8.0)
+                            opacity: if it.is_hidden { 0.55 } else { 1.0 }
+                        })
+                        let lbl_wrap_st = v.style(ui.Style {
+                            bg: if is_sel { .Some(pal.sel_bg) } else { .Some(ui.Color.clear()) }
+                            radius: 4.0
+                            pad: ui.Insets.xy(5.0, 1.5)
+                        })
+                        let name_st = v.style(ui.Style {
+                            font: ui.Font.aligned(label_pt, ui.FACE_REGULAR, .Center)
+                            color: .Some(if is_sel { pal.sel_fg } else { pal.fg })
+                        })
+                        let disp_name = trim_label(it.name, max_lbl)
+
+                        v.col_ix(ix, ui.Box { w: .Fill, style: tile_st, align: .Center, gap: 5.0 }) { mut v =>
+                            if !img.is_none() {
+                                v.image("ic", ui.Size.new(icon_pt, icon_pt), img)
+                            } else {
+                                let fb_st = v.style(ui.Style {
+                                    bg: .Some(pal.surface_bg)
+                                    radius: 6.0
+                                })
+                                v.rect("ic_fb", ui.Box { style: fb_st, w: .Fixed { pt: icon_pt }, h: .Fixed { pt: icon_pt } })
+                            }
+                            v.row("lbl_pill", ui.Box { w: .Hug, style: lbl_wrap_st, justify: .Center }) { mut v =>
+                                v.text("nm", disp_name, name_st)
+                            }
+                        }
+                        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                            match ev.kind {
+                                .Down { button, clicks } => match button {
+                                    .Left => {
+                                        if single_click || clicks >= 2u32 {
+                                            ui.Reply.Send(Msg.Activate(ix))
+                                        } else {
+                                            ui.Reply.Send(Msg.Select(ix))
+                                        }
+                                    }
+                                    .Right => ui.Reply.Send(Msg.OpenItemContext { idx: ix, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                                    _ => ui.Reply.Pass
+                                }
+                                _ => ui.Reply.Pass
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        match ev.kind {
+            .Down { button, .. } => match button {
+                .Left => ui.Reply.Send(.ClearSelection)
+                .Right => ui.Reply.Send(.OpenCanvasContext { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                _ => ui.Reply.Pass
+            }
+            _ => ui.Reply.Pass
+        }
+    }
+}
+
+priv fn draw_col_hdr(mut v: ui.View<Msg>, key: str, label: str, active: bool, asc: bool, w: ui.Sizing, pal: DesktopPalette, by: SortBy) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(pal.surface_hover.with_alpha(0.45))
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active { pal.fg } else { pal.muted_fg })
+    })
+    let suffix = if active { if asc { " ▴" } else { " ▾" } } else { "" }
+    v.row(key, ui.Box { w: w, style: st, align: .Center }) { mut v =>
+        v.on_click(Msg.SortSelect(by))
+        v.text("t", "$label$suffix", txt_st)
+    }
+}
+
+priv fn draw_details_list(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(pal.window_bg)
+        pad: ui.Insets.xy(4.0, 0.0)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let list_bg_st = v.style(ui.Style { bg: .Some(pal.view_bg) })
+    let single_click = s.cfg.single_click
+
+    v.col("det_wrap", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("det_hdr", ui.Box { style: hdr_st, h: .Fixed { pt: 26.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            draw_col_hdr(mut v, "hc_name", "Name", s.sort_by == .Name, s.sort_asc, .Fill, pal, .Name)
+            draw_col_hdr(mut v, "hc_size", "Size", s.sort_by == .Size, s.sort_asc, .Fixed { pt: 76.0 }, pal, .Size)
+            draw_col_hdr(mut v, "hc_type", "Type", s.sort_by == .Type, s.sort_asc, .Fixed { pt: 108.0 }, pal, .Type)
+            draw_col_hdr(mut v, "hc_mod", "Date Modified", s.sort_by == .Modified, s.sort_asc, .Fixed { pt: 118.0 }, pal, .Modified)
+        }
+        v.rect("det_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+        v.col("det_canvas", ui.Box { w: .Fill, h: .Fill, style: list_bg_st }) { mut v =>
+            v.scroll("det_scroll", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+                for ix in 0..s.items.len() {
+                    let .Some(it_v) = s.items.get_view(ix) else { continue }
+                    let it = it_v.clone()
+                    let is_sel = s.selected == .Some(ix)
+                    let img = pick_item_icon(s.icons, it)
+                    let zebra = (ix % 2u64) == 1u64
+                    let row_st = v.style(ui.Style {
+                        bg: if is_sel {
+                            .Some(pal.sel_bg)
+                        } else if zebra {
+                            .Some(pal.fg.with_alpha(0.025))
+                        } else {
+                            .Some(ui.Color.clear())
+                        }
+                        hover_bg: if is_sel { .Some(pal.sel_bg) } else { .Some(pal.surface_hover.with_alpha(0.35)) }
+                        pad: ui.Insets.xy(10.0, 0.0)
+                        opacity: if it.is_hidden { 0.55 } else { 1.0 }
+                    })
+                    let name_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        color: .Some(if is_sel { pal.sel_fg } else { pal.fg })
+                    })
+                    let meta_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.88) } else { pal.muted_fg })
+                    })
+                    let mono_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5, ui.FACE_MONO)
+                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.88) } else { pal.muted_fg })
+                    })
+                    let stxt = if it.is_dir { "—" } else { human_size(it.size) }
+                    let ttxt = trim_label(type_label(it), 15)
+                    let mtxt = format_modified(it.modified_ns)
+
+                    v.row_ix(ix, ui.Box { style: row_st, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                        v.row("c_nm", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            if !img.is_none() {
+                                v.image("ic", ui.Size.new(18.0, 18.0), img)
+                            }
+                            v.text("nm", trim_label(it.name, 30), name_st)
+                        }
+                        v.row("c_sz", ui.Box { w: .Fixed { pt: 76.0 }, align: .Center }) { mut v =>
+                            v.text("sz", stxt, mono_st)
+                        }
+                        v.row("c_tp", ui.Box { w: .Fixed { pt: 108.0 }, align: .Center }) { mut v =>
+                            v.text("tp", ttxt, meta_st)
+                        }
+                        v.row("c_md", ui.Box { w: .Fixed { pt: 118.0 }, align: .Center }) { mut v =>
+                            v.text("md", mtxt, mono_st)
+                        }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                        match ev.kind {
+                            .Down { button, clicks } => match button {
+                                .Left => {
+                                    if single_click || clicks >= 2u32 {
+                                        ui.Reply.Send(Msg.Activate(ix))
+                                    } else {
+                                        ui.Reply.Send(Msg.Select(ix))
+                                    }
+                                }
+                                .Right => ui.Reply.Send(Msg.OpenItemContext { idx: ix, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                                _ => ui.Reply.Pass
+                            }
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+            match ev.kind {
+                .Down { button, .. } => match button {
+                    .Left => ui.Reply.Send(.ClearSelection)
+                    .Right => ui.Reply.Send(.OpenCanvasContext { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                    _ => ui.Reply.Pass
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floating Overlay Menus (Menubar Dropdowns & Right-Click Context Menu)
+// ---------------------------------------------------------------------------
+
+priv fn draw_floating_menu_shell(
+    mut v: ui.View<Msg>,
+    key: str,
+    x: f32,
+    y: f32,
+    width: f32,
+    pal: DesktopPalette,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let vp = v.vp()
+    let left = clamp_pos(x, 4.0, vp.w - width - 8.0)
+    let top = clamp_pos(y, 4.0, vp.h - 240.0)
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.window_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 16.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.45
+    })
+
+    v.stack(key, ui.Box.fill()) { mut v =>
+        v.row("backdrop", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(.CloseOverlays)
+            v.on_right_click(.CloseOverlays)
+        }
+        v.col("pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 1.0 }) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    if s.open_menu == .None { return }
+    let has_sel = s.selected is .Some(_)
+    let has_clip = s.clipboard is .Some(_)
+    let x: f32 = match s.open_menu {
+        .File => 6.0
+        .Edit => 46.0
+        .View => 88.0
+        .Go => 136.0
+        .Help => 172.0
+        .None => 6.0
+    }
+    let y: f32 = 28.0
+
+    draw_floating_menu_shell(mut v, "mb_dropdown", x, y, 224.0, pal) { mut v =>
+        match s.open_menu {
+            .File => {
+                draw_menu_row(mut v, MenuItemSpec { key: "m_mkdir", label: "Create Folder…", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false }, pal, .OpenNewFolderDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_mkfile", label: "Create Document…", shortcut: "", disabled: false, destructive: false }, pal, .OpenNewFileDialog)
+                draw_menu_sep(mut v, "s1", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_props", label: "Properties", shortcut: "Alt+Enter", disabled: !has_sel, destructive: false }, pal, .OpenPropertiesDialog)
+                draw_menu_sep(mut v, "s2", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "m_quit", label: "Close Window", shortcut: "Ctrl+Q", disabled: false, destructive: false }, pal, .Quit)
+            }
+            .Edit => {
+                draw_menu_row(mut v, MenuItemSpec { key: "e_cut", label: "Cut", shortcut: "Ctrl+X", disabled: !has_sel, destructive: false }, pal, .CutSelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_copy", label: "Copy", shortcut: "Ctrl+C", disabled: !has_sel, destructive: false }, pal, .CopySelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
+                draw_menu_sep(mut v, "s1", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_ren", label: "Rename…", shortcut: "F2", disabled: !has_sel, destructive: false }, pal, .OpenRenameDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "e_del", label: "Delete", shortcut: "Del", disabled: !has_sel, destructive: true }, pal, .OpenDeleteDialog)
+            }
+            .View => {
+                draw_menu_row(mut v, MenuItemSpec { key: "v_rel", label: "Reload", shortcut: "F5", disabled: false, destructive: false }, pal, .Refresh)
+                draw_menu_sep(mut v, "s1", pal)
+                let hid_lbl = if s.cfg.show_hidden { "✓ Show Hidden Files" } else { "Show Hidden Files" }
+                draw_menu_row(mut v, MenuItemSpec { key: "v_hid", label: hid_lbl, shortcut: "Ctrl+H", disabled: false, destructive: false }, pal, .ToggleHidden)
+                let sb_lbl = if s.cfg.show_statusbar { "✓ Statusbar" } else { "Statusbar" }
+                draw_menu_row(mut v, MenuItemSpec { key: "v_sb", label: sb_lbl, shortcut: "", disabled: false, destructive: false }, pal, .ToggleStatusbar)
+                draw_menu_sep(mut v, "s2", pal)
+                let ico_lbl = if s.cfg.view_mode == .Icons { "● View as Icons" } else { "View as Icons" }
+                let det_lbl = if s.cfg.view_mode == .Details { "● View as Detailed List" } else { "View as Detailed List" }
+                draw_menu_row(mut v, MenuItemSpec { key: "v_ico", label: ico_lbl, shortcut: "Ctrl+1", disabled: false, destructive: false }, pal, .SetView(.Icons))
+                draw_menu_row(mut v, MenuItemSpec { key: "v_det", label: det_lbl, shortcut: "Ctrl+2", disabled: false, destructive: false }, pal, .SetView(.Details))
+                draw_menu_sep(mut v, "s3", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "v_zin", label: "Zoom In", shortcut: "Ctrl++", disabled: false, destructive: false }, pal, .ZoomIn)
+                draw_menu_row(mut v, MenuItemSpec { key: "v_zout", label: "Zoom Out", shortcut: "Ctrl+-", disabled: false, destructive: false }, pal, .ZoomOut)
+                draw_menu_row(mut v, MenuItemSpec { key: "v_zrst", label: "Normal Size (${s.cfg.icon_zoom_pct}%)", shortcut: "Ctrl+0", disabled: false, destructive: false }, pal, .ZoomReset)
+                draw_menu_sep(mut v, "s4", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "v_thm", label: "Reload Desktop Theme", shortcut: "", disabled: false, destructive: false }, pal, .ReloadSystemTheme)
+                let lt_lbl = if s.use_light_override { "Use System Theme" } else { "Preview Light Theme" }
+                draw_menu_row(mut v, MenuItemSpec { key: "v_lt", label: lt_lbl, shortcut: "", disabled: false, destructive: false }, pal, .ToggleThemeOverride)
+            }
+            .Go => {
+                draw_menu_row(mut v, MenuItemSpec { key: "g_up", label: "Open Parent", shortcut: "Backspace", disabled: s.cwd == "/", destructive: false }, pal, .GoUp)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_home", label: "Home", shortcut: "", disabled: false, destructive: false }, pal, .GoHome)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_proj", label: "Projects", shortcut: "", disabled: false, destructive: false }, pal, .Navigate("${s.home}/Projects/linux"))
+                draw_menu_row(mut v, MenuItemSpec { key: "g_sd", label: "SD Card", shortcut: "", disabled: false, destructive: false }, pal, .Navigate("/sdcard"))
+                draw_menu_sep(mut v, "s1", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_loc", label: "Open Location…", shortcut: "Ctrl+L", disabled: false, destructive: false }, pal, .ToggleLocationMode)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_fnd", label: "Filter Files…", shortcut: "Ctrl+F", disabled: false, destructive: false }, pal, .ToggleSearch)
+            }
+            .Help => {
+                draw_menu_row(mut v, MenuItemSpec { key: "h_about", label: "About BloodFile", shortcut: "", disabled: false, destructive: false }, pal, .OpenAboutDialog)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn draw_context_menu(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    if s.ctx_target == .None { return }
+    let has_clip = s.clipboard is .Some(_)
+
+    draw_floating_menu_shell(mut v, "ctx_menu", s.ctx_x, s.ctx_y, 214.0, pal) { mut v =>
+        match s.ctx_target {
+            .Item(_) => {
+                draw_menu_row(mut v, MenuItemSpec { key: "c_open", label: "Open", shortcut: "Enter", disabled: false, destructive: false }, pal, .ActivateSelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
+                draw_menu_sep(mut v, "s1", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_cut", label: "Cut", shortcut: "Ctrl+X", disabled: false, destructive: false }, pal, .CutSelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_copy", label: "Copy", shortcut: "Ctrl+C", disabled: false, destructive: false }, pal, .CopySelected)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
+                draw_menu_sep(mut v, "s2", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_ren", label: "Rename…", shortcut: "F2", disabled: false, destructive: false }, pal, .OpenRenameDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_del", label: "Delete", shortcut: "Del", disabled: false, destructive: true }, pal, .OpenDeleteDialog)
+                draw_menu_sep(mut v, "s3", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "c_prop", label: "Properties", shortcut: "Alt+Enter", disabled: false, destructive: false }, pal, .OpenPropertiesDialog)
+            }
+            .Canvas => {
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_dir", label: "Create Folder…", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false }, pal, .OpenNewFolderDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_doc", label: "Create Document…", shortcut: "", disabled: false, destructive: false }, pal, .OpenNewFileDialog)
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_term", label: "Open Terminal Here", shortcut: "F4", disabled: false, destructive: false }, pal, .OpenTerminalHere)
+                draw_menu_sep(mut v, "s1", pal)
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_paste", label: "Paste", shortcut: "Ctrl+V", disabled: !has_clip, destructive: false }, pal, .PasteHere)
+                draw_menu_sep(mut v, "s2", pal)
+                let hid_lbl = if s.cfg.show_hidden { "✓ Show Hidden Files" } else { "Show Hidden Files" }
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_hid", label: hid_lbl, shortcut: "Ctrl+H", disabled: false, destructive: false }, pal, .ToggleHidden)
+                draw_menu_row(mut v, MenuItemSpec { key: "bg_rel", label: "Reload", shortcut: "F5", disabled: false, destructive: false }, pal, .Refresh)
+            }
+            .None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme-Matched Modal Dialogs
+// ---------------------------------------------------------------------------
+
+priv fn draw_modal(mut v: ui.View<Msg>, key: str, title: str, pal: DesktopPalette, body: |mut ui.View<Msg>| -> ()) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.52))
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.window_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(18.0)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.55
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(pal.fg)
+    })
+
+    v.stack(key, ui.Box.fill()) { mut v =>
+        v.row("scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(.DialogCancel)
+        }
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box { justify: .Center }) { mut v =>
+                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 380.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                    v.text("dlg_title", title, title_st)
+                    body(mut v)
+                }
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_prop_row(mut v: ui.View<Msg>, key: str, k: str, val: str, pal: DesktopPalette) {
+    let k_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(pal.muted_fg)
+    })
+    let v_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(pal.fg)
+    })
+    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.row("kw", ui.Box { w: .Fixed { pt: 88.0 } }) { mut v => v.text("k", k, k_st) }
+        v.text("v", trim_label(val, 36), v_st)
+    }
+}
+
+priv fn draw_dialogs(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
+    let field_st = v.style(ui.Style {
+        bg: .Some(pal.view_bg)
+        color: .Some(pal.fg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(pal.fg)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(pal.muted_fg)
+    })
+
+    match s.dialog {
+        .None => {}
+        .NewFolder { name } => {
+            draw_modal(mut v, "dlg_mkdir", "Create New Folder", pal) { mut v =>
+                v.field("f_mkdir", "Folder name", name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }, |move t| Msg.DialogInput(move t))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .DialogConfirm)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .DialogCancel)
+                v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Create", primary: true, danger: false }, pal, .DialogConfirm)
+                }
+            }
+        }
+        .NewFile { name } => {
+            draw_modal(mut v, "dlg_mkfile", "Create New Document", pal) { mut v =>
+                v.field("f_mkfile", "File name", name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }, |move t| Msg.DialogInput(move t))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .DialogConfirm)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .DialogCancel)
+                v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Create", primary: true, danger: false }, pal, .DialogConfirm)
+                }
+            }
+        }
+        .Rename { old_name, name, .. } => {
+            draw_modal(mut v, "dlg_ren", "Rename “$old_name”", pal) { mut v =>
+                v.field("f_ren", "New name", name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }, |move t| Msg.DialogInput(move t))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .DialogConfirm)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .DialogCancel)
+                v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Rename", primary: true, danger: false }, pal, .DialogConfirm)
+                }
+            }
+        }
+        .ConfirmDelete { target_path, name, is_dir } => {
+            let what = if is_dir { "folder and all of its contents" } else { "file" }
+            draw_modal(mut v, "dlg_del", "Delete “$name”?", pal) { mut v =>
+                v.text("warn", "This will permanently delete the $what.", body_st)
+                v.text("path", target_path, muted_st)
+                v.row("btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "c", label: "Cancel", primary: false, danger: false }, pal, .DialogCancel)
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Delete", primary: false, danger: true }, pal, .DialogConfirm)
+                }
+            }
+        }
+        .Properties { item } => {
+            let img = pick_item_icon(s.icons, item)
+            let perms = format_mode(item.mode, item.is_dir, item.is_symlink)
+            let sz_str = if item.is_dir { "Directory" } else { "${human_size(item.size)} (${item.size} B)" }
+            draw_modal(mut v, "dlg_props", "Properties", pal) { mut v =>
+                v.row("hdr", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    if !img.is_none() {
+                        v.image("ic", ui.Size.new(44.0, 44.0), img)
+                    }
+                    v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("nm", item.name, body_st)
+                        v.text("tp", type_label(item), muted_st)
+                    }
+                }
+                v.col("kv", ui.Box { gap: 6.0 }) { mut v =>
+                    draw_prop_row(mut v, "p1", "Location", parent_dir(item.path), pal)
+                    draw_prop_row(mut v, "p2", "Size", sz_str, pal)
+                    draw_prop_row(mut v, "p3", "Permissions", perms, pal)
+                    draw_prop_row(mut v, "p4", "Modified", format_modified(item.modified_ns), pal)
+                    if !item.link_target.is_empty() {
+                        draw_prop_row(mut v, "p5", "Target", item.link_target, pal)
+                    }
+                }
+                v.row("btns", ui.Box { justify: .End }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Close", primary: true, danger: false }, pal, .DialogCancel)
+                }
+            }
+        }
+        .About => {
+            draw_modal(mut v, "dlg_about", "BloodFile", pal) { mut v =>
+                v.text("d1", "Native GPU file manager written in Blood.", body_st)
+                v.text("d2", "Theme: ${s.theme_meta.theme_label}", muted_st)
+                v.text("d3", "Icons: ${s.theme_meta.icon_theme}", muted_st)
+                v.text("d4", "Config: thunar.xml + uca.xml + gtk-3.0", muted_st)
+                v.row("btns", ui.Box { justify: .End }) { mut v =>
+                    draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Close", primary: true, danger: false }, pal, .DialogCancel)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root View
+// ---------------------------------------------------------------------------
+
+pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
+    let pal = active_pal(s)
+    let root_st = v.style(ui.Style { bg: .Some(pal.window_bg) })
+    let vdiv_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let empty_bg = v.style(ui.Style { bg: .Some(pal.view_bg) })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(pal.muted_fg)
+    })
+    let sb_st = v.style(ui.Style {
+        bg: .Some(pal.window_bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let sb_txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(pal.muted_fg)
+    })
+
+    v.stack("app_stack", ui.Box.fill()) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
+            // Thunar-compatible keyboard shortcuts
+            v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+            v.key(ui.KeyIn.Char { ch: 'h' }, ui.Mods { cmd: true }, .ToggleHidden)
+            v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .SetView(.Icons))
+            v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .SetView(.Details))
+            v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, .ToggleLocationMode)
+            v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .ToggleSearch)
+            v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+            v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelected)
+            v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods { cmd: true }, .CutSelected)
+            v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteHere)
+            v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .OpenNewFolderDialog)
+            v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
+            v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
+            v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomReset)
+            v.key(ui.KeyIn.F { n: 2u8 }, ui.Mods {}, .OpenRenameDialog)
+            v.key(ui.KeyIn.F { n: 4u8 }, ui.Mods {}, .OpenTerminalHere)
+            v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, .Refresh)
+            v.key(ui.KeyIn.Delete, ui.Mods {}, .OpenDeleteDialog)
+            v.key(ui.KeyIn.Backspace, ui.Mods {}, .GoUp)
+            v.key(ui.KeyIn.Left, ui.Mods { opt: true }, .GoBack)
+            v.key(ui.KeyIn.Right, ui.Mods { opt: true }, .GoForward)
+            v.key(ui.KeyIn.Up, ui.Mods { opt: true }, .GoUp)
+            v.key(ui.KeyIn.Enter, ui.Mods { opt: true }, .OpenPropertiesDialog)
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .ActivateSelected)
+            v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(1))
+            v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(-1))
+            v.key(ui.KeyIn.Right, ui.Mods {}, .MoveSelection(1))
+            v.key(ui.KeyIn.Left, ui.Mods {}, .MoveSelection(-1))
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlays)
+
+            if s.cfg.show_menubar {
+                draw_menubar(s, pal, mut v)
+            }
+
+            draw_toolbar(s, pal, mut v)
+
+            // Flush edge-to-edge split pane (sidebar | 1px divider | file view)
+            v.row("workspace", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+                draw_sidebar(s, pal, mut v)
+                v.rect("split_div", ui.Box { style: vdiv_st, w: .Fixed { pt: 1.0 }, h: .Fill })
+
+                v.col("main_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    if s.items.is_empty() {
+                        v.row("empty", ui.Box { style: empty_bg, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            let msg = if s.filter_query.is_empty() {
+                                "Folder is empty"
+                            } else {
+                                "No items matching “${s.filter_query}”"
+                            }
+                            v.text("empty_lbl", msg, muted_st)
+                        }
+                        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                            match ev.kind {
+                                .Down { button, .. } => match button {
+                                    .Right => ui.Reply.Send(.OpenCanvasContext { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                                    _ => ui.Reply.Pass
+                                }
+                                _ => ui.Reply.Pass
+                            }
+                        }
+                    } else {
+                        match s.cfg.view_mode {
+                            .Icons => draw_icon_grid(s, pal, mut v)
+                            .Details => draw_details_list(s, pal, mut v)
+                        }
+                    }
+                }
+            }
+
+            // Quiet native statusbar
+            if s.cfg.show_statusbar {
+                v.rect("sb_div", ui.Box { style: vdiv_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+                let total = s.items.len()
+                let dirs = count_folders(s.items)
+                let files = total - dirs
+                let left_txt = match selected_item(s) {
+                    .Some(it) => {
+                        let perms = format_mode(it.mode, it.is_dir, it.is_symlink)
+                        if it.is_dir {
+                            "“${it.name}” — Folder — $perms"
+                        } else {
+                            "“${it.name}” (${human_size(it.size)}) — ${type_label(it)} — $perms"
+                        }
+                    }
+                    .None => {
+                        if total == 1 {
+                            "1 item"
+                        } else {
+                            "$total items ($dirs folders, $files files)"
+                        }
+                    }
+                }
+                let right_txt = if !s.status.is_empty() {
+                    s.status.clone()
+                } else if s.clipboard is .Some(clip) {
+                    let verb = if clip.op == .Cut { "Cut" } else { "Copied" }
+                    "$verb: ${trim_label(clip.name, 20)}"
+                } else if s.cfg.show_hidden {
+                    "Showing hidden files"
+                } else if s.cfg.view_mode == .Icons && s.cfg.icon_zoom_pct != 100 {
+                    "${s.cfg.icon_zoom_pct}%"
+                } else {
+                    ""
+                }
+                v.row("statusbar", ui.Box { style: sb_st, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("sb_l", trim_label(left_txt, 64), sb_txt)
+                    if !right_txt.is_empty() {
+                        v.text("sb_r", trim_label(right_txt, 34), sb_txt)
+                    }
+                }
+            }
+        }
+
+        draw_menubar_dropdown(s, pal, mut v)
+        draw_context_menu(s, pal, mut v)
+        draw_dialogs(s, pal, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure MVU Update
+// ---------------------------------------------------------------------------
+
+priv fn navigate_to(mut s: AppState, target: str, push_history: bool) {
+    let norm = normalize_dir(target)
+    if norm == s.cwd {
+        s.pending.push(.Reload)
+        return
+    }
+    if push_history {
+        s.history_back.push(s.cwd.clone())
+        s.history_fwd.clear()
+    }
+    s.cwd = norm.clone()
+    s.location_draft = norm
+    s.selected = .None
+    s.ctx_target = .None
+    s.open_menu = .None
+    s.filter_query = ""
+    s.search_open = false
+    s.status = ""
+    s.pending.push(.Reload)
+}
+
+pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Navigate(path) => navigate_to(mut s, path, true)
+        .GoBack => {
+            let prev = s.history_back.pop() catch { NotFound => return }
+            s.history_fwd.push(s.cwd.clone())
+            navigate_to(mut s, prev, false)
+        }
+        .GoForward => {
+            let next = s.history_fwd.pop() catch { NotFound => return }
+            s.history_back.push(s.cwd.clone())
+            navigate_to(mut s, next, false)
+        }
+        .GoUp => {
+            let p = parent_dir(s.cwd)
+            if p != s.cwd {
+                navigate_to(mut s, p, true)
+            }
+        }
+        .GoHome => navigate_to(mut s, s.home.clone(), true)
+        .Refresh => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.status = "Reloaded"
+            s.pending.push(.Reload)
+        }
+        .Select(ix) => {
+            if ix < s.items.len() {
+                s.selected = .Some(ix)
+                s.ctx_target = .None
+                s.open_menu = .None
+                s.status = ""
+            }
+        }
+        .ClearSelection => {
+            s.selected = .None
+            s.ctx_target = .None
+            s.open_menu = .None
+        }
+        .OpenItemContext { idx, x, y } => {
+            if idx < s.items.len() {
+                s.selected = .Some(idx)
+                s.ctx_target = .Item(idx)
+                s.ctx_x = x
+                s.ctx_y = y
+                s.open_menu = .None
+            }
+        }
+        .OpenCanvasContext { x, y } => {
+            s.ctx_target = .Canvas
+            s.ctx_x = x
+            s.ctx_y = y
+            s.open_menu = .None
+        }
+        .Activate(ix) => {
+            let .Some(it) = s.items.get_cloned(ix) else { return }
+            s.selected = .Some(ix)
+            s.open_menu = .None
+            s.ctx_target = .None
+            if it.is_dir {
+                navigate_to(mut s, it.path, true)
+            } else {
+                s.status = "Opening ${it.name}…"
+                s.pending.push(.OpenExternal { path: it.path })
+            }
+        }
+        .ActivateSelected => {
+            let .Some(ix) = s.selected else { return }
+            cmds.send(Msg.Activate(ix))
+        }
+        .ToggleMenu(m) => {
+            s.ctx_target = .None
+            s.open_menu = if s.open_menu == m { .None } else { m }
+        }
+        .CloseOverlays => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.dialog = .None
+        }
+        .ToggleLocationMode => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.cfg.location_bar = if s.cfg.location_bar == .Buttons { .Entry } else { .Buttons }
+            s.location_draft = s.cwd.clone()
+        }
+        .LocationInput(txt) => {
+            s.location_draft = move txt
+        }
+        .LocationSubmit => {
+            let raw = s.location_draft.trim()
+            s.cfg.location_bar = .Buttons
+            if !raw.is_empty() {
+                let target = if raw.starts_with("~") {
+                    "${s.home}${raw[1..raw.len()]}"
+                } else {
+                    raw
+                }
+                navigate_to(mut s, target, true)
+            }
+        }
+        .ToggleSearch => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.search_open = !s.search_open
+            if !s.search_open && !s.filter_query.is_empty() {
+                s.filter_query = ""
+                s.pending.push(.Reload)
+            }
+        }
+        .FilterInput(txt) => {
+            s.filter_query = move txt
+            s.selected = .None
+            s.pending.push(.Reload)
+        }
+        .ClearFilter => {
+            s.search_open = false
+            if !s.filter_query.is_empty() {
+                s.filter_query = ""
+                s.pending.push(.Reload)
+            }
+        }
+        .SetView(mode) => {
+            s.cfg.view_mode = mode
+            s.open_menu = .None
+            s.ctx_target = .None
+        }
+        .ZoomIn => {
+            s.cfg.icon_zoom_pct = if s.cfg.icon_zoom_pct < 100 { 100 } else { 150 }
+            s.open_menu = .None
+        }
+        .ZoomOut => {
+            s.cfg.icon_zoom_pct = if s.cfg.icon_zoom_pct > 100 { 100 } else { 75 }
+            s.open_menu = .None
+        }
+        .ZoomReset => {
+            s.cfg.icon_zoom_pct = 100
+            s.open_menu = .None
+        }
+        .ToggleHidden => {
+            s.cfg.show_hidden = !s.cfg.show_hidden
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.pending.push(.Reload)
+        }
+        .ToggleSingleClick => {
+            s.cfg.single_click = !s.cfg.single_click
+            s.open_menu = .None
+        }
+        .ToggleStatusbar => {
+            s.cfg.show_statusbar = !s.cfg.show_statusbar
+            s.open_menu = .None
+        }
+        .ToggleMenubar => {
+            s.cfg.show_menubar = !s.cfg.show_menubar
+            s.open_menu = .None
+        }
+        .ToggleThemeOverride => {
+            s.use_light_override = !s.use_light_override
+            s.open_menu = .None
+            s.pending.push(.ReloadTheme)
+        }
+        .ReloadSystemTheme => {
+            s.use_light_override = false
+            s.open_menu = .None
+            s.pending.push(.ReloadTheme)
+        }
+        .SortSelect(by) => {
+            if s.sort_by == by {
+                s.sort_asc = !s.sort_asc
+            } else {
+                s.sort_by = by
+                s.sort_asc = true
+            }
+            sort_items(mut s.items, s.sort_by, s.sort_asc)
+        }
+        .CopySelected => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(it) = selected_item(s) else { return }
+            s.status = "Copied “${it.name}”"
+            s.clipboard = .Some(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Copy })
+        }
+        .CutSelected => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(it) = selected_item(s) else { return }
+            s.status = "Cut “${it.name}”"
+            s.clipboard = .Some(ClipboardItem { path: it.path, name: it.name, is_dir: it.is_dir, op: .Cut })
+        }
+        .PasteHere => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let clip_opt = s.clipboard.clone()
+            let .Some(clip) = move clip_opt else { return }
+            if clip.op == .Cut {
+                s.clipboard = .None
+            }
+            s.pending.push(.Paste { clip: move clip })
+        }
+        .OpenNewFolderDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.dialog = .NewFolder { name: "" }
+        }
+        .OpenNewFileDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.dialog = .NewFile { name: "" }
+        }
+        .OpenRenameDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(it) = selected_item(s) else { return }
+            s.dialog = .Rename { target_path: it.path, old_name: it.name.clone(), name: it.name }
+        }
+        .OpenDeleteDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(it) = selected_item(s) else { return }
+            s.dialog = .ConfirmDelete { target_path: it.path, name: it.name, is_dir: it.is_dir }
+        }
+        .OpenPropertiesDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(it) = selected_item(s) else { return }
+            s.dialog = .Properties { item: it }
+        }
+        .OpenAboutDialog => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            s.dialog = .About
+        }
+        .DialogInput(txt) => {
+            let cur = std.mem.replace(mut s.dialog, .None)
+            s.dialog = match move cur {
+                .NewFolder { .. } => .NewFolder { name: move txt }
+                .NewFile { .. } => .NewFile { name: move txt }
+                .Rename { target_path, old_name, .. } => {
+                    .Rename { target_path: target_path, old_name: old_name, name: move txt }
+                }
+                other => move other
+            }
+        }
+        .DialogConfirm => {
+            let dlg = std.mem.replace(mut s.dialog, .None)
+            match move dlg {
+                .NewFolder { name } => {
+                    let clean = name.trim()
+                    if !clean.is_empty() {
+                        s.pending.push(.CreateFolder { name: clean })
+                    }
+                }
+                .NewFile { name } => {
+                    let clean = name.trim()
+                    if !clean.is_empty() {
+                        s.pending.push(.CreateFile { name: clean })
+                    }
+                }
+                .Rename { target_path, name, .. } => {
+                    let clean = name.trim()
+                    if !clean.is_empty() {
+                        s.pending.push(.RenameItem { old_path: target_path, new_name: clean })
+                    }
+                }
+                .ConfirmDelete { target_path, is_dir, .. } => {
+                    s.pending.push(.DeleteItem { path: target_path, is_dir: is_dir })
+                }
+                _ => {}
+            }
+        }
+        .DialogCancel => {
+            s.dialog = .None
+        }
+        .RunCustomAction(ix) => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let .Some(act) = s.cfg.custom_actions.get_cloned(ix) else { return }
+            let target = match selected_item(s) {
+                .Some(it) => if it.is_dir { it.path } else { s.cwd.clone() }
+                .None => s.cwd.clone()
+            }
+            s.status = "Launched ${act.name}"
+            s.pending.push(.RunCustomAction { cmd: act.command, target: target })
+        }
+        .OpenTerminalHere => {
+            s.open_menu = .None
+            s.ctx_target = .None
+            let cmd = match s.cfg.custom_actions.get_view(0) {
+                .Some(act) => act.command.clone()
+                .None => "kitty --directory %f"
+            }
+            let target = match selected_item(s) {
+                .Some(it) => if it.is_dir { it.path } else { s.cwd.clone() }
+                .None => s.cwd.clone()
+            }
+            s.status = "Opened terminal"
+            s.pending.push(.RunCustomAction { cmd: cmd, target: target })
+        }
+        .AddCurrentBookmark => {
+            let parts = s.cwd.split("/")
+            let raw_lbl = if !parts.is_empty() {
+                parts.get_cloned(parts.len() - 1) ?? s.cwd.clone()
+            } else {
+                s.cwd.clone()
+            }
+            let label = if raw_lbl.is_empty() { "/" } else { raw_lbl }
+            let dup = false
+            for i in 0..s.cfg.bookmarks.len() {
+                let .Some(bm) = s.cfg.bookmarks.get_view(i) else { continue }
+                if bm.path == s.cwd { dup = true }
+            }
+            if !dup {
+                s.cfg.bookmarks.push(Bookmark { label: label.clone(), path: s.cwd.clone() })
+                s.status = "Bookmarked “$label”"
+                s.pending.push(.SaveBookmark { label: label, path: s.cwd.clone() })
+            } else {
+                s.status = "Already bookmarked"
+            }
+        }
+        .MoveSelection(delta) => {
+            let n = s.items.len()
+            if n == 0 { return }
+            let next: u64 = match s.selected {
+                .None => 0u64
+                .Some(cur) => {
+                    if delta < 0 {
+                        if cur == 0 { 0u64 } else { cur - 1 }
+                    } else {
+                        if cur + 1 >= n { n - 1 } else { cur + 1 }
+                    }
+                }
+            }
+            s.selected = .Some(next)
+            s.status = ""
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Side-Effect Loop (Fs, Process, GPU SVG Icon Atlas)
+// ---------------------------------------------------------------------------
+
+priv fn save_gtk_bookmarks(home: str, bms: Vec<Bookmark>) -> bool
+    needs { std.sys.Fs }
+{
+    let dir = "$home/.config/gtk-3.0"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let out = ""
+        for i in 0..bms.len() {
+            let .Some(b) = bms.get_view(i) else { continue }
+            let enc = b.path.clone().replace(" ", "%20")
+            out.push("file://$enc ${b.label}\n")
+        }
+        std.sys.write_text("$dir/bookmarks", out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn reload_dir(mut s: AppState)
+    needs { std.sys.Fs }
+{
+    let res = try { list_directory(s.cwd, s.cfg.show_hidden, s.sort_by, s.sort_asc, s.filter_query)? }
+    match move res {
+        .Ok(list) => {
+            s.items = move list
+            if s.selected is .Some(ix) {
+                if ix >= s.items.len() {
+                    s.selected = .None
+                }
+            }
+        }
+        .Err(_) => {
+            s.status = "Could not read ${s.cwd}"
+            s.items = []
+            s.selected = .None
+        }
+    }
+}
+
+priv fn upload_icons_for_state(mut r: ui.app.Runner<Win, Msg>, mut s: AppState)
+    needs { std.sys.Fs, ui.WindowHost }
+{
+    let pal = active_pal(s)
+    let home = s.home.clone()
+    let icon_theme = s.theme_meta.icon_theme.clone()
+    let atlas = IconAtlas.empty()
+    let _ = r.with_window(.Main) { mut win =>
+        atlas = load_icon_atlas(mut win, home, icon_theme, pal)
+    }
+    if atlas.loaded {
+        s.icons = move atlas
+    }
+}
+
+priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
+    needs { std.sys.Fs, std.sys.Process, ui.WindowHost }
+{
+    if s.pending.is_empty() { return false }
+    let actions = std.mem.replace(mut s.pending, [])
+    let need_reload = false
+    let need_theme = false
+
+    for i in 0..actions.len() {
+        let act = actions.get(i) catch { NotFound => continue }
+        match move act {
+            .Reload => need_reload = true
+            .ReloadTheme => need_theme = true
+            .OpenExternal { path } => {
+                let res = try { open_with_system(path, s.cwd)? }
+                if res.is_err() {
+                    s.status = "Failed to open file"
+                }
+            }
+            .RunCustomAction { cmd, target } => {
+                let res = try { run_uca_command(cmd, target, s.cwd)? }
+                if res.is_err() {
+                    s.status = "Failed to launch action"
+                }
+            }
+            .CreateFolder { name } => {
+                let res = try { create_folder(s.cwd, name)? }
+                if res.is_ok() {
+                    s.status = "Created folder “$name”"
+                    need_reload = true
+                } else {
+                    s.status = "Could not create “$name”"
+                }
+            }
+            .CreateFile { name } => {
+                let res = try { create_empty_file(s.cwd, name)? }
+                if res.is_ok() {
+                    s.status = "Created file “$name”"
+                    need_reload = true
+                } else {
+                    s.status = "Could not create “$name”"
+                }
+            }
+            .RenameItem { old_path, new_name } => {
+                let res = try { rename_item(old_path, new_name)? }
+                if res.is_ok() {
+                    s.status = "Renamed to “$new_name”"
+                    s.selected = .None
+                    need_reload = true
+                } else {
+                    s.status = "Rename failed"
+                }
+            }
+            .DeleteItem { path, is_dir } => {
+                let res = try { delete_item(path, is_dir)? }
+                if res.is_ok() {
+                    s.status = "Deleted item"
+                    s.selected = .None
+                    need_reload = true
+                } else {
+                    s.status = "Delete failed"
+                }
+            }
+            .Paste { clip } => {
+                let res = try { paste_item(clip, s.cwd)? }
+                if res.is_ok() {
+                    s.status = "Pasted successfully"
+                    need_reload = true
+                } else {
+                    s.status = "Paste failed"
+                }
+            }
+            .SaveBookmark { .. } => {
+                if !save_gtk_bookmarks(s.home, s.cfg.bookmarks) {
+                    s.status = "Could not save bookmarks"
+                }
+            }
+        }
+    }
+
+    if need_theme {
+        s.theme_meta = load_desktop_theme(s.home)
+        upload_icons_for_state(mut r, mut s)
+    }
+    if need_reload {
+        reload_dir(mut s)
+    }
+    true
+}
+
+priv fn run_app() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+{
+    let home = std.sys.Env.var("HOME") ?? "/root"
+    let cfg = load_thunar_config(home)
+    let theme_meta = load_desktop_theme(home)
+    let args = std.os.args()
+    let start_dir = if !args.is_empty() {
+        let arg = args.get_cloned(0) ?? home.clone()
+        normalize_dir(arg)
+    } else {
+        home.clone()
+    }
+
+    let state = AppState {
+        home: home,
+        cwd: start_dir.clone(),
+        cfg: move cfg,
+        theme_meta: move theme_meta,
+        location_draft: start_dir,
+    }
+    reload_dir(mut state)
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+
+    let opened = false
+    while r.next(mut state, shell, draw, on) {
+        if !opened {
+            if r.has_open_error(.Main) {
+                return 2u8
+            }
+            if r.is_open(.Main) {
+                opened = true
+                upload_icons_for_state(mut r, mut state)
+                r.invalidate(.Main)
+            }
+        }
+        if flush_pending(mut r, mut state) {
+            r.invalidate(.Main)
+        }
+    }
+    if !opened && r.open_error_count() > 0 { 2u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_app()
+    }
+}
+
+test "renders BloodFile Icon, Details, Menus, Context Menu, and Dialogs headlessly" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/root/Projects/linux")?
+        std.sys.write_text("/root/hello.blood", "namespace hello")?
+
+        let s = AppState {
+            home: "/root",
+            cwd: "/root",
+            cfg: default_config(),
+            theme_meta: ThemeMeta {
+                gtk_theme: "KimSystem-GTK-B",
+                icon_theme: "KimSystem-Dynamic-B",
+                theme_label: "NERV Magi (dark)",
+                palette: default_dark_palette(),
+            },
+            location_draft: "/root",
+        }
+        reload_dir(mut s)
+        assert s.items.len() == 2
+
+        let w = ui.Scene.open<Msg>(512, 700.0, 540.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .ToggleMenu(.File), mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        on(mut s, .SetView(.Details), mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        on(mut s, .OpenItemContext { idx: 0, x: 240.0, y: 180.0 }, mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        on(mut s, .OpenPropertiesDialog, mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+    }
+}

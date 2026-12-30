@@ -1,0 +1,501 @@
+namespace bloodfile
+
+@derive(Copy, Eq, Show)
+pub enum SortBy {
+    Name,
+    Size,
+    Modified,
+    Type,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipOp {
+    Copy,
+    Cut,
+}
+
+@derive(Eq)
+pub struct ClipboardItem {
+    pub path: str,
+    pub name: str,
+    pub is_dir: bool,
+    pub op: ClipOp,
+}
+
+@derive(Eq)
+pub struct FileItem {
+    pub name: str,
+    pub path: str,
+    pub kind: std.sys.FileKind,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub is_exec: bool,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub mode: u16,
+    pub ext: str,
+    pub link_target: str,
+}
+
+@derive(Eq)
+pub struct Crumb {
+    pub label: str,
+    pub path: str,
+}
+
+pub fn file_ext(name: str) -> str {
+    let idx: Option<u64> = .None
+    let n = name.len()
+    for i in 1..n {
+        if name.byte(i) == 46u8 {
+            idx = .Some(i)
+        }
+    }
+    let .Some(dot) = idx else { return "" }
+    if dot + 1 >= n { return "" }
+    std.text.ascii_lower_str(name[dot + 1..n].clone())
+}
+
+pub fn type_label(item: FileItem) -> str {
+    if item.is_symlink && item.is_dir { return "Link → Folder" }
+    if item.is_symlink { return "Symlink" }
+    if item.is_dir { return "Folder" }
+    if item.ext.is_empty() {
+        return if item.is_exec { "Program" } else { "File" }
+    }
+    match item.ext {
+        "blood" => "Blood Source"
+        "c" | "h" | "cpp" | "rs" | "py" | "js" | "ts" | "sh" => "Code (.${item.ext})"
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" => "Config (.${item.ext})"
+        "md" | "txt" | "log" => "Text (.${item.ext})"
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" => "Image (.${item.ext})"
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "Audio (.${item.ext})"
+        "mp4" | "mkv" | "webm" | "mov" => "Video (.${item.ext})"
+        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => "Archive (.${item.ext})"
+        "pdf" => "PDF Document"
+        _ => ".${item.ext}"
+    }
+}
+
+pub fn short_badge(item: FileItem) -> str {
+    if item.is_dir { return "DIR" }
+    if item.is_symlink { return "LNK" }
+    if item.ext.is_empty() {
+        return if item.is_exec { "BIN" } else { "FILE" }
+    }
+    match item.ext {
+        "blood" => "BLD"
+        "json" => "JSON"
+        "toml" => "TOML"
+        "xml" => "XML"
+        "md" => "MD"
+        "txt" | "log" => "TXT"
+        "sh" => "SH"
+        "py" => "PY"
+        "c" | "h" => "C"
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" => "IMG"
+        "mp3" | "wav" | "flac" | "ogg" => "AUD"
+        "mp4" | "mkv" | "webm" => "VID"
+        "zip" | "tar" | "gz" | "xz" | "zst" => "ARC"
+        "pdf" => "PDF"
+        _ => {
+            if item.ext.len() <= 4 { item.ext.clone() } else { item.ext[0..4].clone() }
+        }
+    }
+}
+
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "$bytes B"
+    }
+    let kb_tenths = (bytes * 10) / 1024
+    if kb_tenths < 10240 {
+        let whole = kb_tenths / 10
+        let frac = kb_tenths % 10
+        return "$whole.$frac KB"
+    }
+    let mb_tenths = (bytes * 10) / (1024 * 1024)
+    if mb_tenths < 10240 {
+        let whole = mb_tenths / 10
+        let frac = mb_tenths % 10
+        return "$whole.$frac MB"
+    }
+    let gb_tenths = (bytes * 10) / (1024 * 1024 * 1024)
+    let whole = gb_tenths / 10
+    let frac = gb_tenths % 10
+    "$whole.$frac GB"
+}
+
+priv fn format_mode(mode: u16, is_dir: bool, is_symlink: bool) -> str {
+    if mode == 0u16 {
+        return if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }
+    }
+    let out = if is_symlink { "l" } else if is_dir { "d" } else { "-" }
+    out.push(if (mode & 256u16) != 0u16 { "r" } else { "-" })
+    out.push(if (mode & 128u16) != 0u16 { "w" } else { "-" })
+    out.push(if (mode & 64u16) != 0u16 { "x" } else { "-" })
+    out.push(if (mode & 32u16) != 0u16 { "r" } else { "-" })
+    out.push(if (mode & 16u16) != 0u16 { "w" } else { "-" })
+    out.push(if (mode & 8u16) != 0u16 { "x" } else { "-" })
+    out.push(if (mode & 4u16) != 0u16 { "r" } else { "-" })
+    out.push(if (mode & 2u16) != 0u16 { "w" } else { "-" })
+    out.push(if (mode & 1u16) != 0u16 { "x" } else { "-" })
+    out
+}
+
+pub fn format_modified(ns: i64) -> str {
+    if ns == 0 { return "—" }
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+    if rfc.len() >= 16 {
+        let day = rfc[0..10]
+        let hm = rfc[11..16]
+        "$day $hm"
+    } else {
+        rfc
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    if path == "/" || path.is_empty() { return "/" }
+    let p = std.path.parent(path) catch { NotFound => "/" }
+    if p.is_empty() { "/" } else { p }
+}
+
+pub fn normalize_dir(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return "/" }
+    let norm = std.path.normalize(trimmed)
+    if norm.is_empty() { "/" } else { norm }
+}
+
+pub fn breadcrumbs(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = [Crumb { label: "/", path: "/" }]
+    if path == "/" || path.is_empty() {
+        return out
+    }
+    let parts = path.split("/")
+    let acc = ""
+    for i in 0..parts.len() {
+        let .Some(seg_v) = parts.get_view(i) else { continue }
+        let seg = seg_v.to_owned()
+        if seg.is_empty() { continue }
+        acc.push("/$seg")
+        out.push(Crumb { label: seg, path: acc.clone() })
+    }
+    out
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    if la < lb {
+        .Less
+    } else if la > lb {
+        .Greater
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn flip_ord(o: Ordering, asc: bool) -> Ordering {
+    if asc { return o }
+    match o {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+pub fn sort_items(mut items: Vec<FileItem>, sort_by: SortBy, asc: bool) {
+    items.sort_by { a, b =>
+        // Thunar keeps folders grouped before files.
+        if a.is_dir != b.is_dir {
+            return if a.is_dir { .Less } else { .Greater }
+        }
+        let primary = match sort_by {
+            .Name => cmp_str_ci(a.name, b.name)
+            .Size => cmp_u64(a.size, b.size)
+            .Modified => cmp_i64(a.modified_ns, b.modified_ns)
+            .Type => cmp_str_ci(a.ext, b.ext)
+        }
+        let ordered = flip_ord(primary, asc)
+        if ordered == .Equal {
+            cmp_str_ci(a.name, b.name)
+        } else {
+            ordered
+        }
+    }
+}
+
+priv fn list_directory(
+    dir: str,
+    show_hidden: bool,
+    sort_by: SortBy,
+    asc: bool,
+    query: str,
+) -> Vec<FileItem>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let raw = std.sys.Fs.list(dir)?
+    let q = std.text.ascii_lower_str(query.trim())
+    let items: Vec<FileItem> = []
+
+    for i in 0..raw.len() {
+        let .Some(ent) = raw.get_view(i) else { continue }
+        let name = ent.name.clone()
+        let is_hidden = ent.hidden || name.starts_with(".")
+        if !show_hidden && is_hidden { continue }
+        if !q.is_empty() && !std.text.ascii_lower_str(name).contains(q) { continue }
+
+        let full = std.path.join(dir, name)
+        let st_opt = try { std.sys.Fs.lstat(full)? }
+        let kind = ent.kind
+        let is_symlink = kind == .Symlink
+        let is_dir = kind == .Dir
+        let size: u64 = 0
+        let mod_ns: i64 = 0
+        let mode: u16 = 0u16
+        let link_target = ""
+
+        if st_opt is .Ok(st) {
+            size = st.len
+            mod_ns = st.modified.ns
+            mode = st.mode
+        }
+        if is_symlink {
+            let link_res = try { std.sys.Fs.read_link(full)? }
+            if move link_res is .Ok(t) {
+                link_target = move t
+            }
+            let target_st = try { std.sys.Fs.stat(full)? }
+            if target_st is .Ok(tst) {
+                if tst.kind == .Dir { is_dir = true }
+                size = tst.len
+                mod_ns = tst.modified.ns
+            }
+        }
+        let is_exec = !is_dir && ((mode & 73u16) != 0u16)
+        let ext = if is_dir { "" } else { file_ext(name) }
+
+        items.push(FileItem {
+            name: name,
+            path: full,
+            kind: kind,
+            is_dir: is_dir,
+            is_symlink: is_symlink,
+            is_hidden: is_hidden,
+            is_exec: is_exec,
+            size: size,
+            modified_ns: mod_ns,
+            mode: mode,
+            ext: ext,
+            link_target: link_target,
+        })
+    }
+
+    sort_items(mut items, sort_by, asc)
+    items
+}
+
+pub fn unique_dest(dir: str, name: str) -> str
+    needs { std.sys.Fs }
+{
+    let candidate = std.path.join(dir, name)
+    let exists0 = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+    if !exists0 { return candidate }
+
+    for n in 1u64..100u64 {
+        let suffix = if n == 1 { " (copy)" } else { " (copy $n)" }
+        let next = std.path.join(dir, "$name$suffix")
+        let ex = std.sys.Fs.exists(next) catch { std.sys.IoError { .. } => false }
+        if !ex { return next }
+    }
+    std.path.join(dir, "$name (copy)")
+}
+
+priv fn copy_recursive(src: str, dst: str, depth: u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if depth > 32 { return }
+    let st = std.sys.Fs.lstat(src)?
+    if st.kind == .Dir {
+        std.sys.Fs.make_dir_all(dst)?
+        let kids = std.sys.Fs.list(src)?
+        for i in 0..kids.len() {
+            let .Some(k) = kids.get_view(i) else { continue }
+            let kname = k.name.clone()
+            copy_recursive(std.path.join(src, kname), std.path.join(dst, kname), depth + 1)?
+        }
+    } else {
+        let _ = std.sys.Fs.copy_file(src, dst)?
+    }
+}
+
+pub fn paste_item(clip: ClipboardItem, dst_dir: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let dest = unique_dest(dst_dir, clip.name)
+    match clip.op {
+        .Cut => {
+            std.sys.Fs.rename(clip.path, dest)?
+        }
+        .Copy => {
+            copy_recursive(clip.path, dest, 0)?
+        }
+    }
+    dest
+}
+
+pub fn create_folder(dir: str, name: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let full = std.path.join(dir, name)
+    std.sys.Fs.create_dir(full)?
+    full
+}
+
+pub fn create_empty_file(dir: str, name: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let full = std.path.join(dir, name)
+    std.sys.write_text(full, "")?
+    full
+}
+
+pub fn rename_item(old_path: str, new_name: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let dir = parent_dir(old_path)
+    let dest = std.path.join(dir, new_name)
+    std.sys.Fs.rename(old_path, dest)?
+    dest
+}
+
+pub fn delete_item(path: str, is_dir: bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if is_dir {
+        std.sys.Fs.remove_tree(path)?
+    } else {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+pub fn launch_detached(program: str, args: Vec<str>, cwd: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let detached = child.detach()
+    match move detached {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: leftover, error }) => {
+            std.sys.IoChild.abort(move leftover)
+            fail error
+        }
+    }
+}
+
+pub fn run_uca_command(command_tpl: str, target_path: str, cwd: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let tokens = command_tpl.trim().split(" ")
+    if tokens.is_empty() { return }
+    let prog = tokens.get_cloned(0) ?? ""
+    if prog.is_empty() { return }
+    let args: Vec<str> = []
+    for i in 1..tokens.len() {
+        let .Some(tok_v) = tokens.get_view(i) else { continue }
+        let tok = tok_v.to_owned()
+        if tok.is_empty() { continue }
+        let expanded = tok.replace("%f", target_path).replace("%F", target_path).replace("%d", cwd)
+        args.push(move expanded)
+    }
+    launch_detached(prog, args, cwd)?
+}
+
+pub fn open_with_system(path: str, cwd: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    launch_detached("xdg-open", [path.clone()], cwd)?
+}
+
+test "lists, sorts folders first, filters hidden, and copies/renames/deletes in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/work/zeta")?
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.write_text("/work/.secret", "hidden")?
+        std.sys.write_text("/work/notes.md", "hello")?
+        std.sys.write_text("/work/app.blood", "namespace app")?
+
+        let visible = list_directory("/work", false, .Name, true, "")?
+        assert visible.len() == 4
+        let .Some(first) = visible.get_view(0) else { assert false; return }
+        assert first.name == "alpha" && first.is_dir
+        let .Some(second) = visible.get_view(1) else { assert false; return }
+        assert second.name == "zeta" && second.is_dir
+        let .Some(third) = visible.get_view(2) else { assert false; return }
+        assert third.name == "app.blood" && !third.is_dir
+
+        let all = list_directory("/work", true, .Name, true, "")?
+        assert all.len() == 5
+
+        let filtered = list_directory("/work", false, .Name, true, "blood")?
+        assert filtered.len() == 1
+
+        let copied = paste_item(
+            ClipboardItem { path: "/work/notes.md", name: "notes.md", is_dir: false, op: .Copy },
+            "/work",
+        )?
+        assert copied == "/work/notes.md (copy)"
+        assert std.sys.Fs.exists(copied)?
+
+        let renamed = rename_item(copied, "readme.txt")?
+        assert renamed == "/work/readme.txt"
+        assert std.sys.Fs.exists(renamed)?
+
+        delete_item(renamed, false)?
+        assert !std.sys.Fs.exists(renamed)?
+
+        let crumbs = breadcrumbs("/root/Projects/linux")
+        assert crumbs.len() == 4
+    }
+}
