@@ -57,24 +57,68 @@ pub fn file_ext(name: str) -> str {
     std.text.ascii_lower_str(name[dot + 1..n].clone())
 }
 
+priv fn ascii_upper_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
 pub fn type_label(item: FileItem) -> str {
-    if item.is_symlink && item.is_dir { return "Link → Folder" }
-    if item.is_symlink { return "Symlink" }
+    if item.is_symlink && item.is_dir { return "Folder Link" }
+    if item.is_symlink { return "Symbolic Link" }
     if item.is_dir { return "Folder" }
     if item.ext.is_empty() {
-        return if item.is_exec { "Program" } else { "File" }
+        return if item.is_exec { "Executable" } else { "File" }
     }
     match item.ext {
         "blood" => "Blood Source"
-        "c" | "h" | "cpp" | "rs" | "py" | "js" | "ts" | "sh" => "Code (.${item.ext})"
-        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" => "Config (.${item.ext})"
-        "md" | "txt" | "log" => "Text (.${item.ext})"
-        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" => "Image (.${item.ext})"
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "Audio (.${item.ext})"
-        "mp4" | "mkv" | "webm" | "mov" => "Video (.${item.ext})"
-        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => "Archive (.${item.ext})"
+        "c" => "C Source"
+        "h" | "hpp" => "C/C++ Header"
+        "cpp" | "cc" | "cxx" => "C++ Source"
+        "rs" => "Rust Source"
+        "py" => "Python Script"
+        "js" | "mjs" | "cjs" => "JavaScript"
+        "ts" | "tsx" => "TypeScript"
+        "sh" | "bash" | "zsh" => "Shell Script"
+        "kt" | "kts" => "Kotlin Source"
+        "java" => "Java Source"
+        "go" => "Go Source"
+        "html" | "htm" => "HTML Document"
+        "css" | "scss" => "Stylesheet"
+        "json" => "JSON Data"
+        "toml" => "TOML Config"
+        "yaml" | "yml" => "YAML Config"
+        "xml" => "XML Document"
+        "ini" | "conf" | "cfg" => "Config File"
+        "md" | "markdown" => "Markdown Document"
+        "txt" => "Plain Text"
+        "log" => "Log File"
+        "png" => "PNG Image"
+        "jpg" | "jpeg" => "JPEG Image"
+        "webp" => "WebP Image"
+        "svg" => "SVG Image"
+        "gif" => "GIF Image"
+        "bmp" => "Bitmap Image"
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "Audio File"
+        "mp4" | "mkv" | "webm" | "mov" => "Video File"
+        "zip" => "ZIP Archive"
+        "tar" => "TAR Archive"
+        "gz" => "Gzip Archive"
+        "xz" => "XZ Archive"
+        "zst" => "Zstandard Archive"
+        "7z" => "7z Archive"
         "pdf" => "PDF Document"
-        _ => ".${item.ext}"
+        "desktop" => "Desktop Entry"
+        _ => "${ascii_upper_str(item.ext)} File"
     }
 }
 

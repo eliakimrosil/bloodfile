@@ -3,6 +3,12 @@ namespace bloodfile
 @derive(Copy, Eq, Show)
 priv enum Win { Main }
 
+priv const FACE_UI_REGULAR: u8 = 16u8
+priv const FACE_UI_MEDIUM: u8 = 17u8
+priv const FACE_UI_SEMIBOLD: u8 = 18u8
+priv const FACE_UI_BOLD: u8 = 19u8
+priv const FACE_UI_MONO: u8 = 20u8
+
 @derive(Copy, Eq, Show)
 priv enum OpenMenu {
     None,
@@ -139,8 +145,10 @@ pub struct AppState {
     pub cfg: ThunarConfig,
     pub theme_meta: ThemeMeta,
     pub theme_stamp: (i64, i64),
+    pub ui_font_sans: str = "Adwaita Sans",
+    pub ui_font_mono: str = "Adwaita Mono",
     pub dir_mtime: i64 = 0,
-    pub win_w: f32 = 760.0,
+    pub win_w: f32 = 960.0,
     pub use_light_override: bool = false,
     pub icons: IconAtlas = IconAtlas.empty(),
     pub items: Vec<FileItem> = [],
@@ -250,14 +258,25 @@ priv fn clear_selection(mut s: AppState) {
 priv fn icon_grid_cols(win_w: f32, sidebar_w: f32, zoom_pct: u64) -> u64 {
     let usable_w = win_w - sidebar_w - 28.0
     let tile_w: f32 = if zoom_pct >= 150 {
-        138.0
+        148.0
     } else if zoom_pct <= 75 {
-        98.0
+        108.0
     } else {
-        118.0
+        128.0
     }
     let raw_cols = if usable_w > 0.0 { (usable_w / tile_w).to_u64() } else { 3u64 }
     if raw_cols < 3u64 { 3u64 } else if raw_cols > 7u64 { 7u64 } else { raw_cols }
+}
+
+priv fn details_name_max_chars(win_w: f32, sidebar_w: f32) -> u64 {
+    let avail = win_w - sidebar_w - 490.0
+    if avail <= 160.0 { return 18u64 }
+    let est = (avail / 8.8).to_u64()
+    if est < 18u64 { 18u64 } else if est > 100u64 { 100u64 } else { est }
+}
+
+priv fn plural_unit(n: u64, singular: str, plural: str) -> str {
+    if n == 1u64 { "1 $singular" } else { "$n $plural" }
 }
 
 priv fn folder_label_for(cwd: str, home: str) -> str {
@@ -383,15 +402,15 @@ priv fn draw_icon_btn(mut v: ui.View<Msg>, spec: IconBtnSpec, pal: DesktopPalett
         radius: 5.0
         opacity: if spec.disabled { 0.32 } else { 1.0 }
     })
-    v.row(spec.key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+    v.row(spec.key, ui.Box { style: st, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
         if !spec.disabled {
             v.on_click(move msg)
         }
         if !spec.img.is_none() {
-            v.image("ic", ui.Size.new(15.0, 15.0), spec.img)
+            v.image("ic", ui.Size.new(16.0, 16.0), spec.img)
         } else {
             let txt_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
                 color: .Some(pal.fg)
             })
             v.text("fb", spec.fallback, txt_st)
@@ -418,18 +437,18 @@ priv fn draw_menu_row(mut v: ui.View<Msg>, spec: MenuItemSpec, pal: DesktopPalet
             .Some(pal.sel_bg)
         }
         radius: 4.0
-        pad: ui.Insets.xy(10.0, 5.0)
+        pad: ui.Insets.xy(10.0, 6.0)
         opacity: if spec.disabled { 0.38 } else { 1.0 }
     })
     let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(13.0, FACE_UI_REGULAR)
         color: .Some(if spec.destructive { pal.danger } else { pal.fg })
     })
     let sc_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(12.0, FACE_UI_REGULAR)
         color: .Some(pal.muted_fg)
     })
-    v.row(spec.key, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+    v.row(spec.key, ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 18.0 }) { mut v =>
         if !spec.disabled {
             v.on_click(move msg)
         }
@@ -470,10 +489,10 @@ priv fn draw_dlg_btn(mut v: ui.View<Msg>, spec: DlgBtnSpec, pal: DesktopPalette,
         border: if spec.primary || spec.danger { .None } else { .Some(pal.border) }
         border_w: if spec.primary || spec.danger { 0.0 } else { 1.0 }
         radius: 5.0
-        pad: ui.Insets.xy(14.0, 6.0)
+        pad: ui.Insets.xy(16.0, 7.0)
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, if spec.primary || spec.danger { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        font: ui.Font.sized(13.0, if spec.primary || spec.danger { FACE_UI_SEMIBOLD } else { FACE_UI_MEDIUM })
         color: .Some(fg)
     })
     v.row(spec.key, ui.Box { w: .Hug, style: st, align: .Center, justify: .Center }) { mut v =>
@@ -491,10 +510,10 @@ priv fn draw_menubar_item(mut v: ui.View<Msg>, key: str, label: str, active: boo
         bg: if active { .Some(pal.sel_bg) } else { .Some(ui.Color.clear()) }
         hover_bg: if active { .Some(pal.sel_bg) } else { .Some(pal.surface_hover.with_alpha(0.55)) }
         radius: 4.0
-        pad: ui.Insets.xy(9.0, 3.0)
+        pad: ui.Insets.xy(10.0, 4.0)
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(13.0, FACE_UI_REGULAR)
         color: .Some(if active { pal.sel_fg } else { pal.fg })
     })
     v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v =>
@@ -510,7 +529,7 @@ priv fn draw_menubar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     })
     let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
     v.col("menubar_box", ui.Box { gap: 0.0 }) { mut v =>
-        v.row("menubar", ui.Box { style: bar_st, h: .Fixed { pt: 27.0 }, align: .Center, gap: 1.0 }) { mut v =>
+        v.row("menubar", ui.Box { style: bar_st, h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0 }) { mut v =>
             draw_menubar_item(mut v, "mb_file", "File", s.open_menu == .File, pal, .File)
             draw_menubar_item(mut v, "mb_edit", "Edit", s.open_menu == .Edit, pal, .Edit)
             draw_menubar_item(mut v, "mb_view", "View", s.open_menu == .View, pal, .View)
@@ -534,7 +553,7 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     let vsep_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
 
     v.col("toolbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
-        v.row("toolbar", ui.Box { style: tb_st, h: .Fixed { pt: 38.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("toolbar", ui.Box { style: tb_st, h: .Fixed { pt: 42.0 }, align: .Center, gap: 6.0 }) { mut v =>
             v.row("nav_grp", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                 draw_icon_btn(mut v, IconBtnSpec { key: "nav_b", img: s.icons.nav_back, fallback: "←", active: false, disabled: s.history_back.is_empty() }, pal, .GoBack)
                 draw_icon_btn(mut v, IconBtnSpec { key: "nav_f", img: s.icons.nav_fwd, fallback: "→", active: false, disabled: s.history_fwd.is_empty() }, pal, .GoForward)
@@ -547,17 +566,17 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 border: .Some(pal.border)
                 border_w: 1.0
                 radius: 5.0
-                pad: ui.Insets.xy(4.0, 2.0)
+                pad: ui.Insets.xy(5.0, 2.0)
             })
-            v.row("loc_bar", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: loc_box_st, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+            v.row("loc_bar", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: loc_box_st, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                 match s.cfg.location_bar {
                     .Buttons => {
                         let crumbs = breadcrumbs(s.cwd)
                         let sep_st = v.style(ui.Style {
-                            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                            font: ui.Font.sized(12.0, FACE_UI_REGULAR)
                             color: .Some(pal.muted_fg)
                         })
-                        v.row("crumbs", ui.Box { w: .Fill, align: .Center, gap: 1.0 }) { mut v =>
+                        v.row("crumbs", ui.Box { w: .Fill, align: .Center, gap: 2.0 }) { mut v =>
                             let start: u64 = if crumbs.len() > 5 { crumbs.len() - 5 } else { 0 }
                             if start > 0 {
                                 v.text("el", "…", sep_st)
@@ -568,16 +587,16 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                                     v.text("sp_$i", "›", sep_st)
                                 }
                                 let is_last = i + 1 == crumbs.len()
-                                let clbl = trim_label(c.label.clone(), 16)
+                                let clbl = trim_label(c.label.clone(), 20)
                                 let cpath = c.path.clone()
                                 let cr_st = v.style(ui.Style {
                                     bg: if is_last { .Some(pal.surface_bg) } else { .Some(ui.Color.clear()) }
                                     hover_bg: .Some(pal.surface_hover.with_alpha(0.55))
                                     radius: 4.0
-                                    pad: ui.Insets.xy(7.0, 3.0)
+                                    pad: ui.Insets.xy(8.0, 3.0)
                                 })
                                 let cr_txt = v.style(ui.Style {
-                                    font: ui.Font.sized(12.0, if is_last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                                    font: ui.Font.sized(13.0, if is_last { FACE_UI_SEMIBOLD } else { FACE_UI_REGULAR })
                                     color: .Some(if is_last { pal.fg } else { pal.muted_fg })
                                 })
                                 v.row("cr_$i", ui.Box { w: .Hug, style: cr_st, align: .Center }) { mut v =>
@@ -592,13 +611,13 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                             bg: .Some(ui.Color.clear())
                             color: .Some(pal.fg)
                             pad: ui.Insets.xy(6.0, 3.0)
-                            font: ui.Font.sized(12.5, ui.FACE_MONO)
+                            font: ui.Font.sized(13.0, FACE_UI_MONO)
                         })
                         v.field(
                             "loc_input",
                             "/path/to/directory",
                             s.location_draft,
-                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: entry_st },
+                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: entry_st },
                             |move txt| Msg.LocationInput(move txt),
                         )
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .LocationSubmit)
@@ -627,7 +646,7 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
         if s.search_open || !s.filter_query.is_empty() {
             let fbar_st = v.style(ui.Style {
                 bg: .Some(pal.header_bg)
-                pad: ui.Insets.xy(10.0, 5.0)
+                pad: ui.Insets.xy(10.0, 6.0)
             })
             let finput_st = v.style(ui.Style {
                 bg: .Some(pal.view_bg)
@@ -636,10 +655,10 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 border_w: 1.0
                 radius: 4.0
                 pad: ui.Insets.xy(8.0, 4.0)
-                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                font: ui.Font.sized(13.0, FACE_UI_REGULAR)
             })
             let lbl_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
                 color: .Some(pal.muted_fg)
             })
             v.rect("f_top", ui.Box { style: vsep_st, w: .Fill, h: .Fixed { pt: 1.0 } })
@@ -647,9 +666,9 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 v.text("flbl", "Filter:", lbl_st)
                 v.field(
                     "filter_field",
-                    "Type filename to filter...",
+                    "Filter by name…",
                     s.filter_query,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: finput_st },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: finput_st },
                     |move txt| Msg.FilterInput(move txt),
                 )
                 v.on_key(ui.KeyIn.Escape, ui.Mods {}, .ClearFilter)
@@ -657,7 +676,7 @@ priv fn draw_toolbar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                     bg: .Some(ui.Color.clear())
                     hover_bg: .Some(pal.surface_hover.with_alpha(0.5))
                     radius: 4.0
-                    pad: ui.Insets.xy(8.0, 3.0)
+                    pad: ui.Insets.xy(8.0, 4.0)
                 })
                 v.row("clr_btn", ui.Box { w: .Hug, style: clr_st, align: .Center }) { mut v =>
                     v.on_click(.ClearFilter)
@@ -679,30 +698,30 @@ priv fn draw_tab_bar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     let div_st = v.style(ui.Style { bg: .Some(pal.border) })
 
     v.col("tabbar_wrap", ui.Box { gap: 0.0 }) { mut v =>
-        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        v.row("tabbar", ui.Box { style: bar_st, h: .Fixed { pt: 32.0 }, align: .Center, gap: 4.0 }) { mut v =>
             for i in 0..s.tabs.len() {
                 let .Some(t) = s.tabs.get_view(i) else { continue }
                 let is_active = i == s.active_tab
                 let tid = t.id
                 let tab_cwd = if is_active { s.cwd.clone() } else { t.cwd.clone() }
-                let lbl = trim_label(folder_label_for(tab_cwd, s.home), 18)
+                let lbl = trim_label(folder_label_for(tab_cwd, s.home), 22)
                 let tab_st = v.style(ui.Style {
                     bg: if is_active { .Some(pal.view_bg) } else { .Some(pal.surface_bg.with_alpha(0.45)) }
                     hover_bg: if is_active { .Some(pal.view_bg) } else { .Some(pal.surface_hover.with_alpha(0.65)) }
                     border: if is_active { .Some(pal.border) } else { .None }
                     border_w: if is_active { 1.0 } else { 0.0 }
                     radius: 4.0
-                    pad: ui.Insets.xy(10.0, 3.0)
+                    pad: ui.Insets.xy(11.0, 3.0)
                 })
                 let txt_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                    font: ui.Font.sized(12.0, if is_active { FACE_UI_SEMIBOLD } else { FACE_UI_REGULAR })
                     color: .Some(if is_active { pal.fg } else { pal.muted_fg })
                 })
-                v.row("ftab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 7.0 }) { mut v =>
+                v.row("ftab_$tid", ui.Box { w: .Hug, h: .Fill, style: tab_st, align: .Center, gap: 8.0 }) { mut v =>
                     v.on_click(Msg.SelectTab(i))
                     v.text("lbl", lbl, txt_st)
                     let x_st = v.style(ui.Style {
-                        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                        font: ui.Font.sized(12.0, FACE_UI_REGULAR)
                         color: .Some(pal.muted_fg)
                     })
                     v.row("fx_$tid", ui.Box { w: .Hug, align: .Center }) { mut v =>
@@ -715,10 +734,10 @@ priv fn draw_tab_bar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 bg: .Some(ui.Color.clear())
                 hover_bg: .Some(pal.surface_hover.with_alpha(0.5))
                 radius: 4.0
-                pad: ui.Insets.xy(7.0, 2.0)
+                pad: ui.Insets.xy(8.0, 2.0)
             })
             let plus_txt = v.style(ui.Style {
-                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                font: ui.Font.sized(14.0, FACE_UI_MEDIUM)
                 color: .Some(pal.muted_fg)
             })
             v.row("ftab_add", ui.Box { w: .Hug, h: .Fill, style: plus_st, align: .Center }) { mut v =>
@@ -734,11 +753,11 @@ priv fn draw_trash_banner(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
     if !is_in_trash(s) { return }
     let bar_st = v.style(ui.Style {
         bg: .Some(pal.surface_bg.with_alpha(0.65))
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(12.0, 7.0)
     })
     let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
     let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
         color: .Some(pal.fg)
     })
     let btn_st = v.style(ui.Style {
@@ -747,7 +766,7 @@ priv fn draw_trash_banner(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
         border: .Some(pal.border)
         border_w: 1.0
         radius: 4.0
-        pad: ui.Insets.xy(10.0, 4.0)
+        pad: ui.Insets.xy(11.0, 5.0)
     })
     let danger_btn_st = v.style(ui.Style {
         bg: .Some(pal.danger.with_alpha(0.18))
@@ -755,20 +774,20 @@ priv fn draw_trash_banner(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
         border: .Some(pal.danger.with_alpha(0.55))
         border_w: 1.0
         radius: 4.0
-        pad: ui.Insets.xy(10.0, 4.0)
+        pad: ui.Insets.xy(11.0, 5.0)
     })
     let btn_txt = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.0, FACE_UI_MEDIUM)
         color: .Some(pal.fg)
     })
     let danger_txt = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.0, FACE_UI_SEMIBOLD)
         color: .Some(pal.danger)
     })
 
     v.col("trash_banner_wrap", ui.Box { gap: 0.0 }) { mut v =>
         v.row("trash_banner", ui.Box { style: bar_st, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-            v.text("tl", "Trash — items here can be restored or permanently emptied.", lbl_st)
+            v.text("tl", "Trash — Select items to restore, or empty the Trash permanently.", lbl_st)
             v.row("tbtns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 if !s.selected.is_empty() {
                     v.row("tr_rest", ui.Box { w: .Hug, style: btn_st, align: .Center }) { mut v =>
@@ -811,14 +830,14 @@ priv fn draw_place_row(mut v: ui.View<Msg>, row: PlaceRow, cwd: str, pal: Deskto
         bg: if active { .Some(pal.accent) } else { .Some(ui.Color.clear()) }
     })
     let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-        color: .Some(if active { pal.fg } else { pal.fg.with_alpha(0.82) })
+        font: ui.Font.sized(14.0, if active { FACE_UI_SEMIBOLD } else { FACE_UI_REGULAR })
+        color: .Some(if active { pal.fg } else { pal.fg.with_alpha(0.86) })
     })
     let target = row.target.clone()
-    v.row(row.key, ui.Box { style: row_st, h: .Fixed { pt: 29.0 }, align: .Center, gap: 9.0 }) { mut v =>
+    v.row(row.key, ui.Box { style: row_st, h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0 }) { mut v =>
         v.rect("ind", ui.Box { style: bar_st, w: .Fixed { pt: 3.0 }, h: .Fill })
         if !row.img.is_none() {
-            v.image("ic", ui.Size.new(15.0, 15.0), row.img)
+            v.image("ic", ui.Size.new(16.0, 16.0), row.img)
         }
         v.text("lbl", row.label, lbl_st)
     }
@@ -840,18 +859,18 @@ priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
         pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 6.0 }
     })
     let hdr_st = v.style(ui.Style {
-        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(11.0, FACE_UI_SEMIBOLD)
         color: .Some(pal.muted_fg)
-        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 3.0 }
+        pad: ui.Insets { left: 13.0, top: 10.0, right: 8.0, bottom: 4.0 }
     })
     let div_st = v.style(ui.Style { bg: .Some(pal.border_subtle) })
     let bm_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(pal.surface_hover.with_alpha(0.45))
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(13.0, 7.0)
     })
     let bm_txt_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
         color: .Some(pal.muted_fg)
     })
 
@@ -870,7 +889,7 @@ priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                 v.text("hdr_bm", "BOOKMARKS", hdr_st)
                 for i in 0..s.cfg.bookmarks.len() {
                     let .Some(bm) = s.cfg.bookmarks.get_view(i) else { continue }
-                    let lbl = trim_label(bm.label.clone(), 16)
+                    let lbl = trim_label(bm.label.clone(), 18)
                     let target = bm.path.clone()
                     draw_place_row(mut v, PlaceRow { key: "bm_$i", img: s.icons.place_star, label: lbl, target: target }, s.cwd, pal)
                 }
@@ -878,10 +897,10 @@ priv fn draw_sidebar(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
         }
 
         v.rect("bm_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
-        v.row("add_bm_row", ui.Box { style: bm_btn_st, align: .Center, gap: 7.0 }) { mut v =>
+        v.row("add_bm_row", ui.Box { style: bm_btn_st, align: .Center, gap: 8.0 }) { mut v =>
             v.on_click(.AddCurrentBookmark)
             if !s.icons.place_star.is_none() {
-                v.image("st", ui.Size.new(13.0, 13.0), s.icons.place_star)
+                v.image("st", ui.Size.new(14.0, 14.0), s.icons.place_star)
             }
             v.text("lbl", "Bookmark Folder", bm_txt_st)
         }
@@ -902,8 +921,8 @@ priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     } else {
         48.0
     }
-    let label_pt: f32 = if s.cfg.icon_zoom_pct >= 150 { 12.5 } else if s.cfg.icon_zoom_pct <= 75 { 11.0 } else { 11.5 }
-    let max_lbl: u64 = if s.cfg.icon_zoom_pct >= 150 { 18 } else if s.cfg.icon_zoom_pct <= 75 { 13 } else { 16 }
+    let label_pt: f32 = if s.cfg.icon_zoom_pct >= 150 { 14.0 } else if s.cfg.icon_zoom_pct <= 75 { 12.0 } else { 13.0 }
+    let max_lbl: u64 = if s.cfg.icon_zoom_pct >= 150 { 22 } else if s.cfg.icon_zoom_pct <= 75 { 15 } else { 18 }
 
     let total = s.items.len()
     let rows = (total + cols_count - 1) / cols_count
@@ -911,13 +930,13 @@ priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
 
     let canvas_st = v.style(ui.Style {
         bg: .Some(pal.view_bg)
-        pad: ui.Insets.xy(12.0, 12.0)
+        pad: ui.Insets.xy(14.0, 14.0)
     })
 
     v.col("icon_canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
-        v.scroll("icon_scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        v.scroll("icon_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             for r in 0..rows {
-                v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
                     for c in 0..cols_count {
                         let ix = r * cols_count + c
                         if ix >= total {
@@ -942,15 +961,15 @@ priv fn draw_icon_grid(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
                         let lbl_wrap_st = v.style(ui.Style {
                             bg: if is_sel { .Some(pal.sel_bg) } else { .Some(ui.Color.clear()) }
                             radius: 4.0
-                            pad: ui.Insets.xy(5.0, 1.5)
+                            pad: ui.Insets.xy(6.0, 2.0)
                         })
                         let name_st = v.style(ui.Style {
-                            font: ui.Font.aligned(label_pt, ui.FACE_REGULAR, .Center)
+                            font: ui.Font.aligned(label_pt, if is_sel { FACE_UI_MEDIUM } else { FACE_UI_REGULAR }, .Center)
                             color: .Some(if is_sel { pal.sel_fg } else { pal.fg })
                         })
                         let disp_name = trim_label(it.name, max_lbl)
 
-                        v.col_ix(ix, ui.Box { w: .Fill, style: tile_st, align: .Center, gap: 5.0 }) { mut v =>
+                        v.col_ix(ix, ui.Box { w: .Fill, style: tile_st, align: .Center, gap: 6.0 }) { mut v =>
                             if !img.is_none() {
                                 v.image("ic", ui.Size.new(icon_pt, icon_pt), img)
                             } else {
@@ -1009,13 +1028,14 @@ priv fn draw_col_hdr(mut v: ui.View<Msg>, key: str, label: str, active: bool, as
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(pal.surface_hover.with_alpha(0.45))
-        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 4.0
+        pad: ui.Insets.xy(2.0, 5.0)
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        font: ui.Font.sized(12.0, if active { FACE_UI_SEMIBOLD } else { FACE_UI_MEDIUM })
         color: .Some(if active { pal.fg } else { pal.muted_fg })
     })
-    let suffix = if active { if asc { " ▴" } else { " ▾" } } else { "" }
+    let suffix = if active { if asc { " ↑" } else { " ↓" } } else { "" }
     v.row(key, ui.Box { w: w, style: st, align: .Center }) { mut v =>
         v.on_click(Msg.SortSelect(by))
         v.text("t", "$label$suffix", txt_st)
@@ -1025,18 +1045,19 @@ priv fn draw_col_hdr(mut v: ui.View<Msg>, key: str, label: str, active: bool, as
 priv fn draw_details_list(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
     let hdr_st = v.style(ui.Style {
         bg: .Some(pal.window_bg)
-        pad: ui.Insets.xy(4.0, 0.0)
+        pad: ui.Insets.xy(12.0, 0.0)
     })
     let div_st = v.style(ui.Style { bg: .Some(pal.border) })
     let list_bg_st = v.style(ui.Style { bg: .Some(pal.view_bg) })
     let single_click = s.cfg.single_click
+    let name_max = details_name_max_chars(v.vp().w, s.cfg.sidebar_w)
 
     v.col("det_wrap", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
-        v.row("det_hdr", ui.Box { style: hdr_st, h: .Fixed { pt: 26.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        v.row("det_hdr", ui.Box { style: hdr_st, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
             draw_col_hdr(mut v, "hc_name", "Name", s.sort_by == .Name, s.sort_asc, .Fill, pal, .Name)
-            draw_col_hdr(mut v, "hc_size", "Size", s.sort_by == .Size, s.sort_asc, .Fixed { pt: 76.0 }, pal, .Size)
-            draw_col_hdr(mut v, "hc_type", "Type", s.sort_by == .Type, s.sort_asc, .Fixed { pt: 108.0 }, pal, .Type)
-            draw_col_hdr(mut v, "hc_mod", "Date Modified", s.sort_by == .Modified, s.sort_asc, .Fixed { pt: 118.0 }, pal, .Modified)
+            draw_col_hdr(mut v, "hc_size", "Size", s.sort_by == .Size, s.sort_asc, .Fixed { pt: 92.0 }, pal, .Size)
+            draw_col_hdr(mut v, "hc_type", "Type", s.sort_by == .Type, s.sort_asc, .Fixed { pt: 148.0 }, pal, .Type)
+            draw_col_hdr(mut v, "hc_mod", "Date Modified", s.sort_by == .Modified, s.sort_asc, .Fixed { pt: 152.0 }, pal, .Modified)
         }
         v.rect("det_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 
@@ -1059,39 +1080,39 @@ priv fn draw_details_list(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
                             .Some(ui.Color.clear())
                         }
                         hover_bg: if is_sel { .Some(pal.sel_bg) } else { .Some(pal.surface_hover.with_alpha(0.35)) }
-                        pad: ui.Insets.xy(10.0, 0.0)
+                        pad: ui.Insets.xy(12.0, 0.0)
                         opacity: if it.is_hidden { 0.55 } else { 1.0 }
                     })
                     let name_st = v.style(ui.Style {
-                        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                        font: ui.Font.sized(14.0, if is_sel { FACE_UI_MEDIUM } else { FACE_UI_REGULAR })
                         color: .Some(if is_sel { pal.sel_fg } else { pal.fg })
                     })
                     let meta_st = v.style(ui.Style {
-                        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.88) } else { pal.muted_fg })
+                        font: ui.Font.sized(12.0, FACE_UI_REGULAR)
+                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.90) } else { pal.muted_fg })
                     })
                     let mono_st = v.style(ui.Style {
-                        font: ui.Font.sized(11.5, ui.FACE_MONO)
-                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.88) } else { pal.muted_fg })
+                        font: ui.Font.sized(12.0, FACE_UI_MONO)
+                        color: .Some(if is_sel { pal.sel_fg.with_alpha(0.90) } else { pal.muted_fg })
                     })
                     let stxt = if it.is_dir { "—" } else { human_size(it.size) }
-                    let ttxt = trim_label(type_label(it), 15)
+                    let ttxt = trim_label(type_label(it), 20)
                     let mtxt = format_modified(it.modified_ns)
 
-                    v.row_ix(ix, ui.Box { style: row_st, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }) { mut v =>
-                        v.row("c_nm", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row_ix(ix, ui.Box { style: row_st, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                        v.row("c_nm", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                             if !img.is_none() {
                                 v.image("ic", ui.Size.new(18.0, 18.0), img)
                             }
-                            v.text("nm", trim_label(it.name, 30), name_st)
+                            v.text("nm", trim_label(it.name, name_max), name_st)
                         }
-                        v.row("c_sz", ui.Box { w: .Fixed { pt: 76.0 }, align: .Center }) { mut v =>
+                        v.row("c_sz", ui.Box { w: .Fixed { pt: 92.0 }, align: .Center }) { mut v =>
                             v.text("sz", stxt, mono_st)
                         }
-                        v.row("c_tp", ui.Box { w: .Fixed { pt: 108.0 }, align: .Center }) { mut v =>
+                        v.row("c_tp", ui.Box { w: .Fixed { pt: 148.0 }, align: .Center }) { mut v =>
                             v.text("tp", ttxt, meta_st)
                         }
-                        v.row("c_md", ui.Box { w: .Fixed { pt: 118.0 }, align: .Center }) { mut v =>
+                        v.row("c_md", ui.Box { w: .Fixed { pt: 152.0 }, align: .Center }) { mut v =>
                             v.text("md", mtxt, mono_st)
                         }
                     }
@@ -1191,15 +1212,15 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
     let in_trash = is_in_trash(s)
     let x: f32 = match s.open_menu {
         .File => 6.0
-        .Edit => 46.0
-        .View => 88.0
-        .Go => 136.0
-        .Help => 172.0
+        .Edit => 50.0
+        .View => 96.0
+        .Go => 148.0
+        .Help => 188.0
         .None => 6.0
     }
-    let y: f32 = 28.0
+    let y: f32 = 31.0
 
-    draw_floating_menu_shell(mut v, "mb_dropdown", x, y, 232.0, pal) { mut v =>
+    draw_floating_menu_shell(mut v, "mb_dropdown", x, y, 256.0, pal) { mut v =>
         match s.open_menu {
             .File => {
                 draw_menu_row(mut v, MenuItemSpec { key: "m_ntab", label: "New Tab", shortcut: "Ctrl+T", disabled: false, destructive: false }, pal, .NewTabHere)
@@ -1233,24 +1254,24 @@ priv fn draw_menubar_dropdown(s: AppState, pal: DesktopPalette, mut v: ui.View<M
                 draw_menu_sep(mut v, "s1", pal)
                 let hid_lbl = if s.cfg.show_hidden { "✓ Show Hidden Files" } else { "Show Hidden Files" }
                 draw_menu_row(mut v, MenuItemSpec { key: "v_hid", label: hid_lbl, shortcut: "Ctrl+H", disabled: false, destructive: false }, pal, .ToggleHidden)
-                let sb_lbl = if s.cfg.show_statusbar { "✓ Statusbar" } else { "Statusbar" }
+                let sb_lbl = if s.cfg.show_statusbar { "✓ Status Bar" } else { "Status Bar" }
                 draw_menu_row(mut v, MenuItemSpec { key: "v_sb", label: sb_lbl, shortcut: "", disabled: false, destructive: false }, pal, .ToggleStatusbar)
                 draw_menu_sep(mut v, "s2", pal)
                 let ico_lbl = if s.cfg.view_mode == .Icons { "● View as Icons" } else { "View as Icons" }
-                let det_lbl = if s.cfg.view_mode == .Details { "● View as Detailed List" } else { "View as Detailed List" }
+                let det_lbl = if s.cfg.view_mode == .Details { "● View as List" } else { "View as List" }
                 draw_menu_row(mut v, MenuItemSpec { key: "v_ico", label: ico_lbl, shortcut: "Ctrl+1", disabled: false, destructive: false }, pal, .SetView(.Icons))
                 draw_menu_row(mut v, MenuItemSpec { key: "v_det", label: det_lbl, shortcut: "Ctrl+2", disabled: false, destructive: false }, pal, .SetView(.Details))
                 draw_menu_sep(mut v, "s3", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "v_zin", label: "Zoom In", shortcut: "Ctrl++", disabled: false, destructive: false }, pal, .ZoomIn)
                 draw_menu_row(mut v, MenuItemSpec { key: "v_zout", label: "Zoom Out", shortcut: "Ctrl+-", disabled: false, destructive: false }, pal, .ZoomOut)
-                draw_menu_row(mut v, MenuItemSpec { key: "v_zrst", label: "Normal Size (${s.cfg.icon_zoom_pct}%)", shortcut: "Ctrl+0", disabled: false, destructive: false }, pal, .ZoomReset)
+                draw_menu_row(mut v, MenuItemSpec { key: "v_zrst", label: "Reset Zoom (${s.cfg.icon_zoom_pct}%)", shortcut: "Ctrl+0", disabled: false, destructive: false }, pal, .ZoomReset)
                 draw_menu_sep(mut v, "s4", pal)
                 draw_menu_row(mut v, MenuItemSpec { key: "v_thm", label: "Reload Desktop Theme", shortcut: "", disabled: false, destructive: false }, pal, .ReloadSystemTheme)
                 let lt_lbl = if s.use_light_override { "Use System Theme" } else { "Preview Light Theme" }
                 draw_menu_row(mut v, MenuItemSpec { key: "v_lt", label: lt_lbl, shortcut: "", disabled: false, destructive: false }, pal, .ToggleThemeOverride)
             }
             .Go => {
-                draw_menu_row(mut v, MenuItemSpec { key: "g_up", label: "Open Parent", shortcut: "Backspace", disabled: s.cwd == "/", destructive: false }, pal, .GoUp)
+                draw_menu_row(mut v, MenuItemSpec { key: "g_up", label: "Open Parent Folder", shortcut: "Backspace", disabled: s.cwd == "/", destructive: false }, pal, .GoUp)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_home", label: "Home", shortcut: "", disabled: false, destructive: false }, pal, .GoHome)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_trash", label: "Trash", shortcut: "", disabled: false, destructive: false }, pal, .GoTrash)
                 draw_menu_row(mut v, MenuItemSpec { key: "g_proj", label: "Projects", shortcut: "", disabled: false, destructive: false }, pal, .Navigate("${s.home}/Projects/linux"))
@@ -1277,7 +1298,7 @@ priv fn draw_context_menu(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>)
         .None => false
     }
 
-    draw_floating_menu_shell(mut v, "ctx_menu", s.ctx_x, s.ctx_y, 224.0, pal) { mut v =>
+    draw_floating_menu_shell(mut v, "ctx_menu", s.ctx_x, s.ctx_y, 248.0, pal) { mut v =>
         match s.ctx_target {
             .Item(_) => {
                 draw_menu_row(mut v, MenuItemSpec { key: "c_open", label: "Open", shortcut: "Enter", disabled: false, destructive: false }, pal, .ActivateSelected)
@@ -1344,7 +1365,7 @@ priv fn draw_modal(mut v: ui.View<Msg>, key: str, title: str, pal: DesktopPalett
         shadow_alpha: 0.55
     })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(16.0, FACE_UI_SEMIBOLD)
         color: .Some(pal.fg)
     })
 
@@ -1355,7 +1376,7 @@ priv fn draw_modal(mut v: ui.View<Msg>, key: str, title: str, pal: DesktopPalett
         v.col("center", ui.Box.fill()) { mut v =>
             v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
             v.row("mid", ui.Box { justify: .Center }) { mut v =>
-                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 390.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0 }) { mut v =>
                     v.text("dlg_title", title, title_st)
                     body(mut v)
                 }
@@ -1367,16 +1388,16 @@ priv fn draw_modal(mut v: ui.View<Msg>, key: str, title: str, pal: DesktopPalett
 
 priv fn draw_prop_row(mut v: ui.View<Msg>, key: str, k: str, val: str, pal: DesktopPalette) {
     let k_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(13.0, FACE_UI_MEDIUM)
         color: .Some(pal.muted_fg)
     })
     let v_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        font: ui.Font.sized(13.0, FACE_UI_MONO)
         color: .Some(pal.fg)
     })
-    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.row("kw", ui.Box { w: .Fixed { pt: 88.0 } }) { mut v => v.text("k", k, k_st) }
-        v.text("v", trim_label(val, 36), v_st)
+    v.row(key, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.row("kw", ui.Box { w: .Fixed { pt: 98.0 } }) { mut v => v.text("k", k, k_st) }
+        v.text("v", trim_label(val, 42), v_st)
     }
 }
 
@@ -1388,14 +1409,14 @@ priv fn draw_dialogs(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
         border_w: 1.0
         radius: 5.0
         pad: ui.Insets.xy(10.0, 7.0)
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(14.0, FACE_UI_REGULAR)
     })
     let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(14.0, FACE_UI_REGULAR)
         color: .Some(pal.fg)
     })
     let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        font: ui.Font.sized(12.0, FACE_UI_MONO)
         color: .Some(pal.muted_fg)
     })
 
@@ -1501,11 +1522,11 @@ priv fn draw_dialogs(s: AppState, pal: DesktopPalette, mut v: ui.View<Msg>) {
             }
         }
         .About => {
-            draw_modal(mut v, "dlg_about", "BloodFile", pal) { mut v =>
+            draw_modal(mut v, "dlg_about", "BloodFile 0.2.0", pal) { mut v =>
                 v.text("d1", "Native GPU file manager written in Blood.", body_st)
                 v.text("d2", "Theme: ${s.theme_meta.theme_label}", muted_st)
                 v.text("d3", "Icons: ${s.theme_meta.icon_theme}", muted_st)
-                v.text("d4", "Config: thunar.xml + uca.xml + gtk-3.0 + XDG Trash", muted_st)
+                v.text("d4", "Fonts: ${s.ui_font_sans} / ${s.ui_font_mono}", muted_st)
                 v.row("btns", ui.Box { justify: .End }) { mut v =>
                     draw_dlg_btn(mut v, DlgBtnSpec { key: "o", label: "Close", primary: true, danger: false }, pal, .DialogCancel)
                 }
@@ -1524,15 +1545,15 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
     let vdiv_st = v.style(ui.Style { bg: .Some(pal.border) })
     let empty_bg = v.style(ui.Style { bg: .Some(pal.view_bg) })
     let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(14.0, FACE_UI_REGULAR)
         color: .Some(pal.muted_fg)
     })
     let sb_st = v.style(ui.Style {
         bg: .Some(pal.window_bg)
-        pad: ui.Insets.xy(10.0, 4.0)
+        pad: ui.Insets.xy(12.0, 5.0)
     })
     let sb_txt = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(12.0, FACE_UI_REGULAR)
         color: .Some(pal.muted_fg)
     })
 
@@ -1593,9 +1614,9 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
                             let msg = if is_in_trash(s) {
                                 "Trash is empty"
                             } else if s.filter_query.is_empty() {
-                                "Folder is empty"
+                                "This folder is empty"
                             } else {
-                                "No items matching “${s.filter_query}”"
+                                "No items match “${s.filter_query}”"
                             }
                             v.text("empty_lbl", msg, muted_st)
                         }
@@ -1641,10 +1662,12 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
                             }
                         }
                         .None => {
-                            if total == 1 {
+                            if total == 0 {
+                                "0 items"
+                            } else if total == 1 {
                                 "1 item"
                             } else {
-                                "$total items ($dirs folders, $files files)"
+                                "${plural_unit(total, "item", "items")} (${plural_unit(dirs, "folder", "folders")}, ${plural_unit(files, "file", "files")})"
                             }
                         }
                     }
@@ -1658,7 +1681,7 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
                         .Some(clip) => {
                             let verb = if clip.op == .Cut { "Cut" } else { "Copied" }
                             if cn == 1u64 {
-                                "$verb: ${trim_label(clip.name, 20)}"
+                                "$verb: ${trim_label(clip.name, 26)}"
                             } else {
                                 "$verb $cn items"
                             }
@@ -1672,10 +1695,11 @@ pub fn draw_view(s: AppState, mut v: ui.View<Msg>) {
                 } else {
                     ""
                 }
-                v.row("statusbar", ui.Box { style: sb_st, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                    v.text("sb_l", trim_label(left_txt, 64), sb_txt)
+                let sb_left_max: u64 = if v.vp().w > 760.0 { 96u64 } else { 64u64 }
+                v.row("statusbar", ui.Box { style: sb_st, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.text("sb_l", trim_label(left_txt, sb_left_max), sb_txt)
                     if !right_txt.is_empty() {
-                        v.text("sb_r", trim_label(right_txt, 34), sb_txt)
+                        v.text("sb_r", trim_label(right_txt, 40), sb_txt)
                     }
                 }
             }
@@ -2526,12 +2550,207 @@ priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
     if need_theme {
         s.theme_meta = load_desktop_theme(s.home)
         s.theme_stamp = theme_mtime_stamp(s.home, s.theme_meta.gtk_theme)
+        let (sans, mono) = resolve_ui_fonts(s.home)
+        s.ui_font_sans = sans.clone()
+        s.ui_font_mono = mono.clone()
+        register_ui_fonts(mut r, sans, mono)
         upload_icons_for_state(mut r, mut s)
     }
     if need_reload {
         reload_dir(mut s)
     }
     changed
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8) {
+            return s[1..s.len() - 1u64].clone().trim()
+        }
+    }
+    s
+}
+
+priv fn is_size_or_style_token(tok: str) -> bool {
+    let t = std.text.ascii_lower_str(tok.trim())
+    if t.is_empty() { return true }
+    let b0 = t.byte(0)
+    if b0 >= 48u8 && b0 <= 57u8 { return true }
+    match t {
+        "regular" | "normal" | "medium" | "semibold" | "demibold" | "bold" | "extrabold"
+        | "ultrabold" | "black" | "heavy" | "light" | "extralight" | "ultralight" | "thin"
+        | "italic" | "oblique" | "book" | "condensed" | "semi-bold" | "extra-light" => true
+        _ => false
+    }
+}
+
+pub fn parse_gtk_font_family(raw: str) -> str {
+    let cleaned = strip_quotes(raw)
+    if cleaned.is_empty() { return "" }
+    let comma = cleaned.find(",") catch { NotFound => cleaned.len() }
+    let head = cleaned[0..comma].clone().trim()
+    let parts = head.split(" ")
+    let end = parts.len()
+    while end > 1u64 {
+        let tok = parts.get_cloned(end - 1u64) ?? ""
+        if is_size_or_style_token(tok) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let out = ""
+    for i in 0..end {
+        let tok = (parts.get_cloned(i) ?? "").trim()
+        if tok.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(tok)
+    }
+    out
+}
+
+priv fn read_gtk_ini_font(home: str) -> str
+    needs { std.sys.Fs }
+{
+    let paths: [str; 2] = [
+        "$home/.config/gtk-3.0/settings.ini",
+        "$home/.config/gtk-4.0/settings.ini",
+    ]
+    for p in paths {
+        let ex = try { std.sys.Fs.exists(p)? }
+        if !(ex is .Ok(true)) { continue }
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(p)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(txt) = txt_opt else { continue }
+        let lines = txt.lines()
+        for i in 0..lines.len() {
+            let .Some(lv) = lines.get_view(i) else { continue }
+            let line = lv.clone().trim()
+            if line.starts_with("gtk-font-name=") {
+                let fam = parse_gtk_font_family(line[14..line.len()].clone())
+                if !fam.is_empty() { return fam }
+            }
+        }
+    }
+    ""
+}
+
+priv fn query_gsettings_font(key: str) -> str
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.Command {
+        program: "gsettings",
+        args: ["get", "org.gnome.desktop.interface", key.clone()],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_000_000_000,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return ""
+    }
+    parse_gtk_font_family(out.stdout)
+}
+
+priv fn fc_family_installed(family: str) -> bool
+    needs { std.sys.Process }
+{
+    let want = std.text.ascii_lower_str(family.trim())
+    if want.is_empty() { return false }
+    let cmd = std.sys.Command {
+        program: "fc-match",
+        args: ["--format=%{family}", family.clone()],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_000_000_000,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false
+    }
+    let matched = out.stdout.trim()
+    let parts = matched.split(",")
+    for i in 0..parts.len() {
+        let got = std.text.ascii_lower_str((parts.get_cloned(i) ?? "").trim())
+        if got == want { return true }
+    }
+    false
+}
+
+priv fn resolve_ui_fonts(home: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let sans = ""
+    let gtk_f = read_gtk_ini_font(home)
+    if !gtk_f.is_empty() && fc_family_installed(gtk_f) {
+        sans = gtk_f
+    }
+    if sans.is_empty() {
+        let gs = query_gsettings_font("font-name")
+        if !gs.is_empty() && fc_family_installed(gs) {
+            sans = gs
+        }
+    }
+    if sans.is_empty() {
+        let sans_fallbacks: [str; 8] = [
+            "Adwaita Sans",
+            "Inter",
+            "Cantarell",
+            "Noto Sans",
+            "IBM Plex Sans",
+            "Ubuntu",
+            "Roboto",
+            "Liberation Sans",
+        ]
+        for cand in sans_fallbacks {
+            if fc_family_installed(cand) {
+                sans = cand.clone()
+                break
+            }
+        }
+    }
+    if sans.is_empty() { sans = "sans-serif" }
+
+    let mono = ""
+    let gs_mono = query_gsettings_font("monospace-font-name")
+    if !gs_mono.is_empty() && fc_family_installed(gs_mono) {
+        mono = gs_mono
+    }
+    if mono.is_empty() {
+        let mono_fallbacks: [str; 7] = [
+            "Adwaita Mono",
+            "JetBrainsMono Nerd Font",
+            "JetBrains Mono",
+            "Cascadia Mono",
+            "Fira Code",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ]
+        for cand in mono_fallbacks {
+            if fc_family_installed(cand) {
+                mono = cand.clone()
+                break
+            }
+        }
+    }
+    if mono.is_empty() { mono = "monospace" }
+    (sans, mono)
+}
+
+priv fn register_ui_fonts(mut r: ui.app.Runner<Win, Msg>, sans: str, mono: str)
+    needs { ui.WindowHost }
+{
+    r.font(FACE_UI_REGULAR, sans.clone(), 0u8)
+    r.font(FACE_UI_MEDIUM, sans.clone(), 1u8)
+    r.font(FACE_UI_SEMIBOLD, sans.clone(), 2u8)
+    r.font(FACE_UI_BOLD, sans, 3u8)
+    r.font(FACE_UI_MONO, mono, 0u8)
 }
 
 priv fn run_app() -> u8
@@ -2541,6 +2760,7 @@ priv fn run_app() -> u8
     let cfg = load_thunar_config(home)
     let theme_meta = load_desktop_theme(home)
     let theme_stamp = theme_mtime_stamp(home, theme_meta.gtk_theme)
+    let (ui_sans, ui_mono) = resolve_ui_fonts(home)
     let args = std.os.args()
     let start_dir = if !args.is_empty() {
         let arg = args.get_cloned(0) ?? home.clone()
@@ -2556,6 +2776,8 @@ priv fn run_app() -> u8
         cfg: move cfg,
         theme_meta: move theme_meta,
         theme_stamp: theme_stamp,
+        ui_font_sans: ui_sans.clone(),
+        ui_font_mono: ui_mono.clone(),
         win_w: init_w,
         location_draft: start_dir,
     }
@@ -2564,6 +2786,7 @@ priv fn run_app() -> u8
 
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
+    register_ui_fonts(mut r, ui_sans, ui_mono)
 
     let opened = false
     while r.next(mut state, shell, draw, on) {
@@ -2664,5 +2887,9 @@ test "renders BloodFile Multi-Select, Tabs, Trash Banner, Menus, and Dialogs hea
 
         on(mut s, .OpenDeleteDialog, mut cmds)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_view)
+
+        assert parse_gtk_font_family("'Adwaita Sans 11'") == "Adwaita Sans"
+        assert parse_gtk_font_family("JetBrainsMono Nerd Font Medium 10.5") == "JetBrainsMono Nerd Font"
+        assert parse_gtk_font_family("\"Inter SemiBold 12\"") == "Inter"
     }
 }
