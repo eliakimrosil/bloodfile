@@ -1818,7 +1818,7 @@ priv fn flush_pending(mut r: ui.app.Runner<Win, Msg>, mut s: AppState) -> bool
 priv fn run_app() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
 {
-    let home = std.sys.Env.var("HOME") ?? "/root"
+    let home = std.sys.Env.var("HOME") ?? "/"
     let cfg = load_thunar_config(home)
     let theme_meta = load_desktop_theme(home)
     let args = std.os.args()
